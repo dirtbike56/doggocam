@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { RateLimiter } from '../src/ratelimit.js';
 import { CODE, CODE2, FakeSocket, connectAndSend, makeHub } from './helpers.js';
+import { SessionStore } from '../src/sessionStore.js';
 
 function setup() {
   const { hub, rooms } = makeHub();
@@ -73,6 +74,87 @@ describe('joining', () => {
     const third = new FakeSocket();
     connectAndSend(hub, third, '10.0.0.4', { t: 'join', code: CODE });
     expect(third.ofType('joined')).toHaveLength(1);
+  });
+
+  it('allows an explicitly shared account to join a device talk-back room', () => {
+    const sessions = new SessionStore(':memory:');
+    const ownerId = 'c3b4e655-7b67-4b6b-b61d-16fdfc023557';
+    const sharedUserId = 'd2a3e544-6a56-4a5a-a50c-05eceb012446';
+    const deviceId = 'e1b5b620-dabc-4e31-b50a-6c8c0f1f89c8';
+    sessions.createUser(ownerId, 'owner@example.test', 'hash', 'viewer');
+    sessions.createUser(sharedUserId, 'shared@example.test', 'hash', 'viewer');
+    sessions.startSession('device-session', ownerId, '2026-01-01T00:00:00.000Z', deviceId);
+    sessions.createDeviceShare(deviceId, ownerId, 'shared@example.test');
+    const { hub } = makeHub({ sessions });
+
+    const camera = new FakeSocket();
+    const cameraConn = hub.connect(camera, '10.0.0.1', ownerId);
+    hub.message(cameraConn, JSON.stringify({ t: 'host', code: CODE, deviceId }));
+    const viewer = new FakeSocket();
+    const viewerConn = hub.connect(viewer, '10.0.0.2', sharedUserId);
+    hub.message(
+      viewerConn,
+      JSON.stringify({
+        t: 'join-device',
+        deviceId,
+        viewerId: 'shared-viewer-123',
+      }),
+    );
+
+    expect(viewer.ofType('joined')).toHaveLength(1);
+    expect(camera.ofType('viewer-joined')[0]).toMatchObject({
+      peerId: viewer.ofType('joined')[0]!.peerId,
+      mode: 'talkback',
+    });
+
+    const replacementCamera = new FakeSocket();
+    const replacementConn = hub.connect(replacementCamera, '10.0.0.1', ownerId);
+    hub.message(
+      replacementConn,
+      JSON.stringify({ t: 'host', code: CODE, deviceId }),
+    );
+    expect(replacementCamera.ofType('viewer-joined')[0]).toMatchObject({
+      peerId: viewer.ofType('joined')[0]!.peerId,
+      mode: 'talkback',
+    });
+
+    hub.close(viewerConn);
+    hub.close(replacementConn);
+    sessions.close();
+  });
+
+  it('rejects unauthenticated and unshared device signaling joins', () => {
+    const sessions = new SessionStore(':memory:');
+    const ownerId = 'c3b4e655-7b67-4b6b-b61d-16fdfc023557';
+    const strangerId = 'a1b2c333-5d44-4e66-a777-b8c9d0e1f222';
+    const deviceId = 'e1b5b620-dabc-4e31-b50a-6c8c0f1f89c8';
+    sessions.createUser(ownerId, 'owner@example.test', 'hash', 'viewer');
+    sessions.createUser(strangerId, 'stranger@example.test', 'hash', 'viewer');
+    sessions.startSession('device-session', ownerId, '2026-01-01T00:00:00.000Z', deviceId);
+    const { hub } = makeHub({ sessions });
+
+    const unauthenticated = new FakeSocket();
+    connectAndSend(hub, unauthenticated, '10.0.0.2', {
+      t: 'join-device',
+      deviceId,
+      viewerId: 'unauth-viewer-123',
+    });
+    expect(unauthenticated.last()).toEqual({ t: 'rejected', reason: 'forbidden' });
+
+    const stranger = new FakeSocket();
+    const strangerConn = hub.connect(stranger, '10.0.0.3', strangerId);
+    hub.message(
+      strangerConn,
+      JSON.stringify({
+        t: 'join-device',
+        deviceId,
+        viewerId: 'stranger-viewer-123',
+      }),
+    );
+    expect(stranger.last()).toEqual({ t: 'rejected', reason: 'forbidden' });
+
+    hub.close(strangerConn);
+    sessions.close();
   });
 });
 

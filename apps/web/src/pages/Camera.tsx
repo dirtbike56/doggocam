@@ -8,6 +8,7 @@ import {
   loadCameraDevice,
   loadMicDevice,
   loadOrCreateCameraCode,
+  loadOrCreateCameraDeviceId,
   saveCameraCode,
   saveCameraDevice,
   saveMicDevice,
@@ -27,7 +28,9 @@ interface SignalPayload {
 
 export default function CameraPage() {
   const [code, setCode] = useState(loadOrCreateCameraCode);
+  const [deviceId] = useState(loadOrCreateCameraDeviceId);
   const [status, setStatus] = useState<Status>('idle');
+  const [authenticated, setAuthenticated] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [signalingUp, setSignalingUp] = useState(false);
   const [viewerIds, setViewerIds] = useState<string[]>([]);
@@ -48,6 +51,9 @@ export default function CameraPage() {
   const sigRef = useRef<SignalingClient | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const ingestPcRef = useRef<RTCPeerConnection | null>(null);
+  const ingestRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ingestStartingRef = useRef(false);
   const iceRef = useRef<IceServer[]>([]);
   const codeRef = useRef(code);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
@@ -57,7 +63,9 @@ export default function CameraPage() {
   codeRef.current = code;
   noiseSuppressionRef.current = noiseSuppression;
 
-  const watchUrl = `${location.origin}/watch#${code}`;
+  const watchUrl = authenticated
+    ? `${location.origin}/watch?deviceId=${encodeURIComponent(deviceId)}`
+    : `${location.origin}/watch#${code}`;
 
   function syncViewers() {
     setViewerIds(Array.from(pcsRef.current.keys()));
@@ -82,15 +90,22 @@ export default function CameraPage() {
     syncViewers();
   }
 
-  async function addViewer(peerId: string) {
+  async function addViewer(peerId: string, mode: 'direct' | 'talkback' = 'direct') {
     const stream = streamRef.current;
-    if (!stream || pcsRef.current.has(peerId)) return;
+    if ((mode === 'direct' && !stream) || pcsRef.current.has(peerId)) return;
 
     const pc = new RTCPeerConnection(rtcConfig(iceRef.current as RTCIceServer[]));
     pcsRef.current.set(peerId, pc);
     syncViewers();
 
-    for (const track of stream.getTracks()) pc.addTrack(track, stream);
+    if (mode === 'talkback') {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+    } else if (stream) {
+      for (const track of stream.getTracks()) pc.addTrack(track, stream);
+    } else {
+      closePeer(peerId);
+      return;
+    }
 
     // Return audio for talk-back arrives on the same audio m-line.
     pc.ontrack = (e) => {
@@ -114,6 +129,85 @@ export default function CameraPage() {
     sigRef.current?.send({ t: 'signal', peerId, data: { sdp: pc.localDescription } });
   }
 
+  async function publishToServer(stream: MediaStream) {
+    if (!authenticated || ingestPcRef.current || ingestStartingRef.current) return;
+    ingestStartingRef.current = true;
+    try {
+      const iceResponse = await fetch('/api/media/ice', { credentials: 'include' });
+      if (!iceResponse.ok) throw new Error('server ICE configuration unavailable');
+      const iceBody = (await iceResponse.json()) as {
+        iceServers: RTCIceServer[];
+      };
+      const pc = new RTCPeerConnection(rtcConfig(iceBody.iceServers));
+      ingestPcRef.current = pc;
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          if (ingestPcRef.current === pc) ingestPcRef.current = null;
+          pc.close();
+          if (statusRef.current === 'live' && streamRef.current) {
+            if (ingestRetryRef.current) clearTimeout(ingestRetryRef.current);
+            ingestRetryRef.current = setTimeout(() => {
+              ingestRetryRef.current = null;
+              if (streamRef.current) void publishToServer(streamRef.current);
+            }, 3000);
+          }
+        }
+      };
+      for (const track of stream.getTracks()) pc.addTrack(track, stream);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitForIceGathering(pc);
+      const response = await fetch('/api/media/whip', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/sdp',
+          'X-DoggoCam-Device': deviceId,
+        },
+        body: pc.localDescription?.sdp ?? '',
+        credentials: 'include',
+      });
+      if (!response.ok) throw new Error(`media ingestion returned ${response.status}`);
+      await pc.setRemoteDescription({ type: 'answer', sdp: await response.text() });
+    } catch (err) {
+      const current = ingestPcRef.current;
+      ingestPcRef.current = null;
+      current?.close();
+      if (statusRef.current === 'live' && streamRef.current) {
+        if (ingestRetryRef.current) clearTimeout(ingestRetryRef.current);
+        ingestRetryRef.current = setTimeout(() => {
+          ingestRetryRef.current = null;
+          if (streamRef.current) void publishToServer(streamRef.current);
+        }, 5000);
+      }
+      console.warn('server media publishing failed', err);
+    } finally {
+      ingestStartingRef.current = false;
+    }
+  }
+
+  function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
+    if (pc.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise((resolve) => {
+      const timeout = window.setTimeout(done, 10_000);
+      function done() {
+        window.clearTimeout(timeout);
+        pc.removeEventListener('icegatheringstatechange', onStateChange);
+        resolve();
+      }
+      function onStateChange() {
+        if (pc.iceGatheringState === 'complete') done();
+      }
+      pc.addEventListener('icegatheringstatechange', onStateChange);
+    });
+  }
+
+  async function replaceIngestTrack(kind: 'video' | 'audio', track: MediaStreamTrack) {
+    const sender = ingestPcRef.current
+      ?.getSenders()
+      .find((candidate) => candidate.track?.kind === kind);
+    await sender?.replaceTrack(track);
+  }
+
   async function onSignal(from: string, data: unknown) {
     const pc = pcsRef.current.get(from);
     if (!pc) return;
@@ -133,9 +227,10 @@ export default function CameraPage() {
     switch (msg.t) {
       case 'hosted':
         iceRef.current = msg.iceServers;
+        if (streamRef.current) void publishToServer(streamRef.current);
         break;
       case 'viewer-joined':
-        void addViewer(msg.peerId);
+        void addViewer(msg.peerId, msg.mode);
         break;
       case 'peer-left':
         closePeer(msg.peerId);
@@ -166,7 +261,7 @@ export default function CameraPage() {
         // Fresh (re)connection: the server has no memory of us — re-run the
         // whole room handshake and let viewers re-join.
         closeAllPeers();
-        sig.send({ t: 'host', code: codeRef.current });
+        sig.send({ t: 'host', code: codeRef.current, deviceId });
       }
     };
     sig.onmessage = handleMessage;
@@ -243,6 +338,14 @@ export default function CameraPage() {
           const fresh = await navigator.mediaDevices.getUserMedia(preferredConstraints());
           const old = streamRef.current;
           streamRef.current = fresh;
+          if (ingestPcRef.current) {
+            const video = fresh.getVideoTracks()[0];
+            const audio = fresh.getAudioTracks()[0];
+            if (video) await replaceIngestTrack('video', video);
+            if (audio) await replaceIngestTrack('audio', audio);
+          } else {
+            void publishToServer(fresh);
+          }
           for (const pc of pcsRef.current.values()) {
             for (const sender of pc.getSenders()) {
               const kind = sender.track?.kind;
@@ -276,6 +379,7 @@ export default function CameraPage() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia(preferredConstraints());
       streamRef.current = stream;
+      void publishToServer(stream);
       watchTracks(stream);
       connectSignaling();
       await acquireWakeLock();
@@ -303,6 +407,7 @@ export default function CameraPage() {
         const sender = pc.getSenders().find((s) => s.track?.kind === kind);
         await sender?.replaceTrack(newTrack);
       }
+      await replaceIngestTrack(kind, newTrack);
       const oldTrack = (kind === 'video' ? stream.getVideoTracks() : stream.getAudioTracks())[0];
       if (oldTrack) {
         stream.removeTrack(oldTrack);
@@ -328,6 +433,10 @@ export default function CameraPage() {
     sigRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    ingestPcRef.current?.close();
+    ingestPcRef.current = null;
+    if (ingestRetryRef.current) clearTimeout(ingestRetryRef.current);
+    ingestRetryRef.current = null;
     wakeLockRef.current?.release().catch(() => {});
     wakeLockRef.current = null;
   }
@@ -339,6 +448,26 @@ export default function CameraPage() {
     closeAllPeers();
     sigRef.current?.send({ t: 'regenerate', code: next });
   }
+
+  useEffect(() => {
+    let active = true;
+    void fetch('/auth/me', { credentials: 'include' })
+      .then((response) => {
+        if (active && response.ok) setAuthenticated(true);
+      })
+      .catch(() => {
+        if (active) setAuthenticated(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authenticated && status === 'live' && streamRef.current) {
+      void publishToServer(streamRef.current);
+    }
+  }, [authenticated, status]);
 
   useEffect(() => {
     if (!panelOpen) return;
@@ -391,7 +520,7 @@ export default function CameraPage() {
   return (
     <div className="page">
       <h1>
-        <Link to="/">babymon</Link> · camera
+        <Link to="/">DoggoCam</Link> · camera
       </h1>
 
       {status === 'idle' && (
@@ -400,6 +529,12 @@ export default function CameraPage() {
             This device becomes the nursery camera. Keep it plugged in with this page open — the
             screen must stay on (we keep it awake and let you dim it).
           </p>
+          {!authenticated && (
+            <p className="muted">
+              Room-code viewing remains available. Sign in to enable server-side recording, history,
+              and shared-device access.
+            </p>
+          )}
           <label className="toggle">
             <input
               type="checkbox"
@@ -533,7 +668,7 @@ export default function CameraPage() {
       {dimmed && (
         <div className="dimOverlay" onClick={() => setDimmed(false)}>
           <span>
-            babymon camera running · {viewerIds.length} watching · tap to wake
+            DoggoCam camera running · {viewerIds.length} watching · tap to wake
           </span>
         </div>
       )}

@@ -2,46 +2,87 @@ services:
   caddy:
     image: caddy:2
     restart: unless-stopped
+    mem_limit: 64m
+    cpus: 0.25
     ports:
-      - '80:80'
-      - '443:443'
-      - '443:443/udp' # HTTP/3
+      - '${WEB_BIND_ADDRESS:-127.0.0.1}:80:80'
+      - '${WEB_BIND_ADDRESS:-127.0.0.1}:443:443'
+      - '${WEB_BIND_ADDRESS:-127.0.0.1}:443:443/udp' # HTTP/3
     volumes:
       # CADDY_VARIANT=.auth in .env mounts Caddyfile.auth (basic auth) instead.
       - ./docker/Caddyfile${CADDY_VARIANT:-}:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    # Passes BASIC_AUTH_USER/HASH through to Caddy. Compose still interpolates
-    # $-signs in .env values, so BASIC_AUTH_HASH must be single-quoted there.
-    env_file:
-      - path: .env
-        required: false
     environment:
       PUBLIC_HOST: ${PUBLIC_HOST:?set PUBLIC_HOST in .env}
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:-}
+      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:-}
 
   app:
     build:
       context: .
       dockerfile: docker/Dockerfile
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
     # No host port needed — Caddy proxies to it on the compose network.
     # Uncomment to also reach the app directly (e.g. LAN use without TLS):
     # ports:
     #   - '8080:8080'
     environment:
       TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET in .env}
+      SETUP_TOKEN: ${SETUP_TOKEN:-}
+      DATABASE_PATH: ${DATABASE_PATH:-/data/doggocam.sqlite}
+      RECORDINGS_DIR: ${RECORDINGS_DIR:-/recordings}
+      MEDIA_INGEST_URL: ${MEDIA_INGEST_URL:-http://mediamtx:8889/doggocam/whip}
+      MEDIA_INGEST_USERNAME: ${MEDIA_INGEST_USERNAME:-}
+      MEDIA_INGEST_PASSWORD: ${MEDIA_INGEST_PASSWORD:-}
+      MEDIA_SERVER_HOST: mediamtx
+      MEDIA_BUFFER_DIR: ${MEDIA_BUFFER_DIR:-/recordings/.buffer}
+      YAMNET_MODEL_PATH: /app/models/yamnet.fp16.onnx
+      BARK_SCORE_THRESHOLD: ${BARK_SCORE_THRESHOLD:-0.25}
+      RECORDING_MAX_BYTES: ${RECORDING_MAX_BYTES:-536870912}
+      RECORDING_RETENTION_DAYS: ${RECORDING_RETENTION_DAYS:-7}
+      RECORDING_CLEANUP_INTERVAL_MS: ${RECORDING_CLEANUP_INTERVAL_MS:-0}
+      NOTIFICATION_WEBHOOK_URL: ${NOTIFICATION_WEBHOOK_URL:-}
+      NOTIFICATION_COOLDOWN_MS: ${NOTIFICATION_COOLDOWN_MS:-30000}
       TURN_URLS: turn:${PUBLIC_HOST:?set PUBLIC_HOST in .env}:3478?transport=udp,turn:${PUBLIC_HOST}:3478?transport=tcp
       STUN_URLS: ${STUN_URLS:-stun:stun.l.google.com:19302}
+    volumes:
+      - app_data:/data
+      - ${RECORDINGS_HOST_PATH:-./data/recordings}:/recordings
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  mediamtx:
+    image: bluenviron/mediamtx:1.15.2
+    restart: unless-stopped
+    mem_limit: 192m
+    cpus: 0.5
+    volumes:
+      - ./docker/mediamtx.yml:/mediamtx.yml:ro
+    command: ["/mediamtx.yml"]
+    environment:
+      MTX_WEBRTCADDITIONALHOSTS: ${PUBLIC_HOST:?set PUBLIC_HOST in .env}
+    ports:
+      - '${MEDIA_BIND_ADDRESS:-127.0.0.1}:8189:8189/udp'
 
   coturn:
     image: coturn/coturn:4
     restart: unless-stopped
+    mem_limit: 64m
+    cpus: 0.25
     # Host networking: TURN needs a range of UDP relay ports; mapping them
     # individually through Docker NAT is slow and error-prone.
     network_mode: host
     command: >-
       -n
       --listening-port=3478
+      --listening-ip=${TURN_BIND_ADDRESS:-127.0.0.1}
+      --relay-ip=${TURN_BIND_ADDRESS:-127.0.0.1}
       --min-port=49160
       --max-port=49200
       --use-auth-secret
@@ -54,5 +95,6 @@ services:
       --no-tlsv1_1
 
 volumes:
+  app_data: # SQLite session metadata; keep separate from future recordings
   caddy_data: # TLS certificates persist across restarts
   caddy_config:

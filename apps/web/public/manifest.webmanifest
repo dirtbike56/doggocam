@@ -1,0 +1,17 @@
+{
+  "name": "DoggoCam",
+  "short_name": "DoggoCam",
+  "description": "Private, self-hosted monitoring for Juniper.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d10",
+  "theme_color": "#0b0d10",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

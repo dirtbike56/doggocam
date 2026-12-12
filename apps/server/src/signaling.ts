@@ -6,7 +6,10 @@ import {
 } from '@babymon/shared';
 import { RateLimiter } from './ratelimit.js';
 import { RoomRegistry, type PeerSocket, type Room } from './rooms.js';
+import type { SessionStore } from './sessionStore.js';
 import { mintIceServers, type TurnConfig } from './turn.js';
+import { randomUUID } from 'node:crypto';
+import type { NotificationService } from './notifications.js';
 
 // Mobile browsers kill pages without closing sockets; keep the ghost window
 // short so a dead viewer frees its room slot quickly.
@@ -20,6 +23,7 @@ interface Connection {
   room: Room | null;
   peerId: string | null; // set for viewers
   viewerId: string | null; // stable per-browser id, set for viewers
+  userId: string | null;
   lastSeen: number;
 }
 
@@ -43,10 +47,12 @@ export class SignalingHub {
     private readonly rooms: RoomRegistry,
     private readonly limiter: RateLimiter,
     private readonly turn: TurnConfig,
+    private readonly sessions?: SessionStore,
     private readonly now: () => number = Date.now,
+    private readonly notifications?: NotificationService,
   ) {}
 
-  connect(socket: PeerSocket, ip: string): Connection {
+  connect(socket: PeerSocket, ip: string, userId: string | null = null): Connection {
     const conn: Connection = {
       socket,
       ip,
@@ -54,6 +60,7 @@ export class SignalingHub {
       room: null,
       peerId: null,
       viewerId: null,
+      userId,
       lastSeen: this.now(),
     };
     this.connections.add(conn);
@@ -75,19 +82,23 @@ export class SignalingHub {
       case 'pong':
         return;
       case 'host':
-        return this.handleHost(conn, msg.code);
+        return this.handleHost(conn, msg.code, msg.deviceId ?? conn.userId);
       case 'join':
         return this.handleJoin(conn, msg.code, msg.viewerId ?? null);
+      case 'join-device':
+        return this.handleJoinDevice(conn, msg.deviceId, msg.viewerId);
       case 'signal':
         return this.handleSignalToViewer(conn, msg.peerId, msg.data);
       case 'signal-camera':
         return this.handleSignalToCamera(conn, msg.data);
       case 'regenerate':
         return this.handleRegenerate(conn, msg.code);
+      case 'event':
+        return this.handleEvent(conn, msg.classification, msg.durationMs ?? null, msg.confidence ?? null);
     }
   }
 
-  private handleHost(conn: Connection, code: string): void {
+  private handleHost(conn: Connection, code: string, deviceId: string | null): void {
     if (conn.role !== null) {
       send(conn.socket, { t: 'error', message: 'already in a room' });
       return;
@@ -100,10 +111,24 @@ export class SignalingHub {
       send(conn.socket, { t: 'rejected', reason: 'bad-code' });
       return;
     }
+    if (!this.rooms.isClaimedBy(code, conn.userId, deviceId)) {
+      send(conn.socket, { t: 'rejected', reason: 'code-in-use' });
+      return;
+    }
+    if (conn.userId && deviceId && this.sessions && !this.sessions.claimDevice(deviceId, conn.userId)) {
+      send(conn.socket, { t: 'rejected', reason: 'code-in-use' });
+      return;
+    }
 
-    const { room, replacedCamera } = this.rooms.host(code, conn.socket);
+    const { room, replacedCamera } = this.rooms.host(code, conn.socket, conn.userId, deviceId);
     conn.role = 'camera';
     conn.room = room;
+    this.sessions?.startSession(
+      room.sessionId,
+      room.ownerUserId,
+      new Date(this.now()).toISOString(),
+      room.deviceId,
+    );
 
     if (replacedCamera) {
       // The old camera connection (refreshed page / rebooted phone) must not
@@ -123,7 +148,11 @@ export class SignalingHub {
     send(conn.socket, { t: 'hosted', iceServers: mintIceServers(this.turn, this.now) });
     // Tell the (possibly new) camera about viewers already waiting.
     for (const peerId of room.viewers.keys()) {
-      send(conn.socket, { t: 'viewer-joined', peerId });
+      send(conn.socket, {
+        t: 'viewer-joined',
+        peerId,
+        mode: room.viewerModes.get(peerId) ?? 'direct',
+      });
     }
     this.broadcastRoster(room);
   }
@@ -142,35 +171,70 @@ export class SignalingHub {
       return;
     }
 
-    // Ghost-busting: the same browser rejoining evicts its previous
-    // connection (mobile browsers kill pages without closing sockets, and the
-    // corpse would otherwise hold a viewer slot until the reaper runs).
-    if (viewerId) {
-      for (const other of [...this.connections]) {
-        if (other !== conn && other.role === 'viewer' && other.viewerId === viewerId) {
-          send(other.socket, { t: 'kicked', reason: 'replaced' });
-          this.close(other);
-          other.socket.close();
-        }
+    this.evictViewerId(conn, viewerId);
+    const result = this.rooms.join(code, conn.socket);
+    this.finishViewerJoin(conn, result, viewerId);
+  }
+
+  private handleJoinDevice(conn: Connection, deviceId: string, viewerId: string): void {
+    if (conn.role !== null) {
+      send(conn.socket, { t: 'error', message: 'already in a room' });
+      return;
+    }
+    if (!this.limiter.allow(conn.ip)) {
+      send(conn.socket, { t: 'rejected', reason: 'rate-limited' });
+      return;
+    }
+    if (!conn.userId || !this.sessions?.canAccessDevice(deviceId, conn.userId)) {
+      send(conn.socket, { t: 'rejected', reason: 'forbidden' });
+      return;
+    }
+    this.evictViewerId(conn, viewerId);
+    this.finishViewerJoin(conn, this.rooms.joinDevice(deviceId, conn.socket), viewerId);
+  }
+
+  private evictViewerId(conn: Connection, viewerId: string | null): void {
+    if (!viewerId) return;
+    for (const other of [...this.connections]) {
+      if (other !== conn && other.role === 'viewer' && other.viewerId === viewerId) {
+        send(other.socket, { t: 'kicked', reason: 'replaced' });
+        this.close(other);
+        other.socket.close();
       }
     }
-    conn.viewerId = viewerId;
+  }
 
-    const result = this.rooms.join(code, conn.socket);
+  private finishViewerJoin(
+    conn: Connection,
+    result: ReturnType<RoomRegistry['join']>,
+    viewerId: string | null,
+  ): void {
     if (!result.ok) {
       send(conn.socket, { t: 'rejected', reason: result.reason });
       return;
     }
 
+    conn.viewerId = viewerId;
     conn.role = 'viewer';
     conn.room = result.room;
     conn.peerId = result.peerId;
+    this.sessions?.viewerConnected(
+      result.room.sessionId,
+      viewerId ?? result.peerId,
+      result.peerId,
+      new Date(this.now()).toISOString(),
+    );
     send(conn.socket, {
       t: 'joined',
       peerId: result.peerId,
       iceServers: mintIceServers(this.turn, this.now),
     });
-    send(result.room.camera, { t: 'viewer-joined', peerId: result.peerId });
+    const mode = result.room.viewerModes.get(result.peerId);
+    send(result.room.camera, {
+      t: 'viewer-joined',
+      peerId: result.peerId,
+      ...(mode ? { mode } : {}),
+    });
     this.broadcastRoster(result.room);
   }
 
@@ -191,6 +255,7 @@ export class SignalingHub {
       send(conn.socket, { t: 'error', message: 'not hosting' });
       return;
     }
+
     if (!isValidRoomCode(newCode)) {
       send(conn.socket, { t: 'error', message: 'invalid code' });
       return;
@@ -204,6 +269,37 @@ export class SignalingHub {
     this.broadcastRoster(conn.room);
   }
 
+  private handleEvent(
+    conn: Connection,
+    classification: 'noise' | 'bark' | 'system',
+    durationMs: number | null,
+    confidence: number | null,
+  ): void {
+    if (conn.role !== 'camera' || !conn.room || !this.sessions) return;
+    const eventId = randomUUID();
+    this.sessions.addEvent({
+      id: eventId,
+      sessionId: conn.room.sessionId,
+      classification,
+      occurredAt: new Date(this.now()).toISOString(),
+      durationMs,
+      confidence,
+    });
+    send(conn.socket, { t: 'event-recorded', eventId });
+    if (classification !== 'system') {
+      const recipients = conn.room.deviceId && this.sessions
+        ? this.sessions.deviceRecipients(conn.room.deviceId)
+        : conn.room.ownerUserId
+          ? [conn.room.ownerUserId]
+          : [];
+      void this.notifications?.sendMany(recipients, classification, {
+        eventId,
+        sessionId: conn.room.sessionId,
+        occurredAt: new Date(this.now()).toISOString(),
+      });
+    }
+  }
+
   close(conn: Connection): void {
     this.connections.delete(conn);
     if (!conn.room) return;
@@ -214,7 +310,22 @@ export class SignalingHub {
         viewer.close();
       }
       this.rooms.close(conn.room);
+      this.sessions?.endSession(conn.room.sessionId, new Date(this.now()).toISOString());
+      const recipients = conn.room.deviceId && this.sessions
+        ? this.sessions.deviceRecipients(conn.room.deviceId)
+        : conn.room.ownerUserId
+          ? [conn.room.ownerUserId]
+          : [];
+      void this.notifications?.sendMany(recipients, 'disconnect', {
+        sessionId: conn.room.sessionId,
+        occurredAt: new Date(this.now()).toISOString(),
+      });
     } else if (conn.role === 'viewer' && conn.peerId) {
+      this.sessions?.viewerDisconnected(
+        conn.room.sessionId,
+        conn.peerId,
+        new Date(this.now()).toISOString(),
+      );
       this.rooms.removeViewer(conn.room, conn.peerId);
       send(conn.room.camera, { t: 'peer-left', peerId: conn.peerId });
       const room = conn.room;

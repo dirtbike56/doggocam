@@ -11,7 +11,11 @@ export const signalData = z.unknown();
 
 export const clientToServer = z.discriminatedUnion('t', [
   // Camera claims (or re-claims after restart) a room for its code.
-  z.object({ t: z.literal('host'), code: z.string().min(12).max(64) }),
+  z.object({
+    t: z.literal('host'),
+    code: z.string().min(12).max(64),
+    deviceId: z.string().uuid().optional(),
+  }),
   // Viewer asks to join the room for a code. viewerId is a stable per-browser
   // id: a rejoin with the same id evicts the previous (possibly dead)
   // connection instead of colliding with it.
@@ -20,12 +24,23 @@ export const clientToServer = z.discriminatedUnion('t', [
     code: z.string().min(12).max(64),
     viewerId: z.string().min(8).max(64).optional(),
   }),
+  z.object({
+    t: z.literal('join-device'),
+    deviceId: z.string().uuid(),
+    viewerId: z.string().min(8).max(64),
+  }),
   // Camera → a specific viewer.
   z.object({ t: z.literal('signal'), peerId: z.string(), data: signalData }),
   // Viewer → camera (target is implicit).
   z.object({ t: z.literal('signal-camera'), data: signalData }),
   // Camera rotates the room code; all viewers are kicked.
   z.object({ t: z.literal('regenerate'), code: z.string().min(12).max(64) }),
+  z.object({
+    t: z.literal('event'),
+    classification: z.enum(['noise', 'bark', 'system']),
+    durationMs: z.number().int().min(0).max(86_400_000).nullable().optional(),
+    confidence: z.number().min(0).max(1).nullable().optional(),
+  }),
   z.object({ t: z.literal('pong') }),
 ]);
 export type ClientToServer = z.infer<typeof clientToServer>;
@@ -39,7 +54,7 @@ export const iceServer = z.object({
 });
 export type IceServer = z.infer<typeof iceServer>;
 
-export const rejectReason = z.enum(['bad-code', 'full', 'rate-limited', 'code-in-use']);
+export const rejectReason = z.enum(['bad-code', 'full', 'rate-limited', 'code-in-use', 'forbidden']);
 export type RejectReason = z.infer<typeof rejectReason>;
 
 export const serverToClient = z.discriminatedUnion('t', [
@@ -48,7 +63,11 @@ export const serverToClient = z.discriminatedUnion('t', [
   z.object({ t: z.literal('joined'), peerId: z.string(), iceServers: z.array(iceServer) }),
   z.object({ t: z.literal('rejected'), reason: rejectReason }),
   // Room membership events.
-  z.object({ t: z.literal('viewer-joined'), peerId: z.string() }),
+  z.object({
+    t: z.literal('viewer-joined'),
+    peerId: z.string(),
+    mode: z.enum(['direct', 'talkback']).optional(),
+  }),
   z.object({ t: z.literal('peer-left'), peerId: z.string() }),
   z.object({ t: z.literal('camera-left') }),
   z.object({ t: z.literal('camera-restarted') }),
@@ -62,6 +81,7 @@ export const serverToClient = z.discriminatedUnion('t', [
   }),
   // Relayed signaling. `from` is a viewer peerId, or 'camera'.
   z.object({ t: z.literal('signal'), from: z.string(), data: signalData }),
+  z.object({ t: z.literal('event-recorded'), eventId: z.string().uuid() }),
   z.object({ t: z.literal('ping') }),
   z.object({ t: z.literal('error'), message: z.string() }),
 ]);

@@ -9,8 +9,12 @@ export interface PeerSocket {
 export interface Room {
   /** sha256 of the room code — the raw code is never stored server-side. */
   codeHash: Buffer;
+  sessionId: string;
+  ownerUserId: string | null;
+  deviceId: string | null;
   camera: PeerSocket;
   viewers: Map<string, PeerSocket>;
+  viewerModes: Map<string, 'direct' | 'talkback'>;
 }
 
 function hashCode(code: string): Buffer {
@@ -34,18 +38,40 @@ export class RoomRegistry {
    * is replaced (phone rebooted / page refreshed) and existing viewers are
    * kept so the new camera can re-offer to them.
    */
-  host(code: string, camera: PeerSocket): { room: Room; replacedCamera: PeerSocket | null } {
+  host(
+    code: string,
+    camera: PeerSocket,
+    ownerUserId: string | null = null,
+    deviceId: string | null = null,
+  ): { room: Room; replacedCamera: PeerSocket | null } {
     const codeHash = hashCode(code);
     const key = codeHash.toString('hex');
     const existing = this.rooms.get(key);
     if (existing) {
+      if (existing.ownerUserId !== ownerUserId || existing.deviceId !== deviceId) {
+        throw new Error('room is already claimed by another camera');
+      }
       const replaced = existing.camera;
       existing.camera = camera;
       return { room: existing, replacedCamera: replaced };
     }
-    const room: Room = { codeHash, camera, viewers: new Map() };
+
+    const room: Room = {
+      codeHash,
+      sessionId: randomUUID(),
+      ownerUserId,
+      deviceId,
+      camera,
+      viewers: new Map(),
+      viewerModes: new Map(),
+    };
     this.rooms.set(key, room);
     return { room, replacedCamera: null };
+  }
+
+  isClaimedBy(code: string, ownerUserId: string | null, deviceId: string | null): boolean {
+    const room = this.rooms.get(hashCode(code).toString('hex'));
+    return !room || (room.ownerUserId === ownerUserId && room.deviceId === deviceId);
   }
 
   join(code: string, viewer: PeerSocket): JoinResult {
@@ -54,11 +80,20 @@ export class RoomRegistry {
     if (!room || !timingSafeEqual(room.codeHash, codeHash)) {
       return { ok: false, reason: 'bad-code' };
     }
-    if (room.viewers.size >= MAX_VIEWERS) {
-      return { ok: false, reason: 'full' };
-    }
+    return this.addViewer(room, viewer, 'direct');
+  }
+
+  joinDevice(deviceId: string, viewer: PeerSocket): JoinResult {
+    const room = [...this.rooms.values()].find((candidate) => candidate.deviceId === deviceId);
+    if (!room) return { ok: false, reason: 'bad-code' };
+    return this.addViewer(room, viewer, 'talkback');
+  }
+
+  private addViewer(room: Room, viewer: PeerSocket, mode: 'direct' | 'talkback'): JoinResult {
+    if (room.viewers.size >= MAX_VIEWERS) return { ok: false, reason: 'full' };
     const peerId = randomUUID();
     room.viewers.set(peerId, viewer);
+    room.viewerModes.set(peerId, mode);
     return { ok: true, peerId, room };
   }
 
@@ -67,6 +102,7 @@ export class RoomRegistry {
     this.rooms.delete(room.codeHash.toString('hex'));
     room.codeHash = hashCode(newCode);
     room.viewers.clear();
+    room.viewerModes.clear();
     this.rooms.set(room.codeHash.toString('hex'), room);
   }
 
@@ -77,6 +113,7 @@ export class RoomRegistry {
 
   removeViewer(room: Room, peerId: string): void {
     room.viewers.delete(peerId);
+    room.viewerModes.delete(peerId);
   }
 
   get size(): number {

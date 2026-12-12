@@ -2,6 +2,7 @@ import type { ServerToClient } from '@babymon/shared';
 import { RateLimiter } from '../src/ratelimit.js';
 import { RoomRegistry, type PeerSocket } from '../src/rooms.js';
 import { SignalingHub } from '../src/signaling.js';
+import type { SessionStore } from '../src/sessionStore.js';
 import type { TurnConfig } from '../src/turn.js';
 
 export class FakeSocket implements PeerSocket {
@@ -33,10 +34,12 @@ export const TEST_TURN: TurnConfig = {
   ttlSeconds: 3600,
 };
 
-export function makeHub(opts: { limiter?: RateLimiter; turn?: TurnConfig } = {}) {
+export function makeHub(
+  opts: { limiter?: RateLimiter; turn?: TurnConfig; sessions?: SessionStore } = {},
+) {
   const rooms = new RoomRegistry();
   const limiter = opts.limiter ?? new RateLimiter(1000, 1000);
-  const hub = new SignalingHub(rooms, limiter, opts.turn ?? TEST_TURN);
+  const hub = new SignalingHub(rooms, limiter, opts.turn ?? TEST_TURN, opts.sessions);
   return { hub, rooms, limiter };
 }
 

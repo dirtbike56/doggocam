@@ -2,6 +2,15 @@ import { generateRoomCode } from '@babymon/shared';
 
 const CAMERA_CODE_KEY = 'babymon.cameraCode';
 const WATCH_CODE_KEY = 'babymon.watchCode';
+const CAMERA_DEVICE_ID_KEY = 'babymon.cameraDeviceId';
+
+export function loadOrCreateCameraDeviceId(): string {
+  const existing = localStorage.getItem(CAMERA_DEVICE_ID_KEY);
+  if (existing) return existing;
+  const id = crypto.randomUUID();
+  localStorage.setItem(CAMERA_DEVICE_ID_KEY, id);
+  return id;
+}
 
 /** The camera's room code persists across restarts (appliance behavior). */
 export function loadOrCreateCameraCode(): string {

@@ -26,7 +26,7 @@ export default function HomePage() {
   function goWatch() {
     const code = parseCodeInput(input);
     if (!code) {
-      setError("That doesn't look like a babymon code or link.");
+      setError("That doesn't look like a DoggoCam code or link.");
       return;
     }
     navigate(`/watch#${code}`);
@@ -34,10 +34,13 @@ export default function HomePage() {
 
   return (
     <div className="page">
-      <h1>babymon</h1>
+      <h1>DoggoCam</h1>
+      <p>
+        <Link to="/login">Sign in</Link> · <Link to="/history">Event history</Link>
+      </p>
       <p className="muted">
-        A baby monitor in your browser. One device is the camera in the nursery; others watch —
-        from the couch or from anywhere.
+        A private dog monitor in your browser. One device watches Juniper; others
+        can check in from the couch or from anywhere.
       </p>
 
       <div className="card">

@@ -5,8 +5,8 @@ export default defineConfig({
   format: ['esm'],
   target: 'node22',
   clean: true,
-  // Bundle everything (workspace TS sources and npm deps alike) so the
-  // runtime image is just Node + one file — no node_modules.
+  // Bundle workspace sources and npm deps. Node's node:sqlite module is loaded
+  // through process.getBuiltinModule because the bundler strips the node: prefix.
   noExternal: [/.*/],
   // Bundled CJS deps (ws) require() node builtins; give ESM output a shim.
   banner: {

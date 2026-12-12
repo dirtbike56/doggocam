@@ -83,6 +83,22 @@ function videoStyle(boost: NightBoost, rotation: Rotation): CSSProperties | unde
   return Object.keys(style).length > 0 ? style : undefined;
 }
 
+function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const timeout = window.setTimeout(done, 10_000);
+    function done() {
+      window.clearTimeout(timeout);
+      pc.removeEventListener('icegatheringstatechange', onStateChange);
+      resolve();
+    }
+    function onStateChange() {
+      if (pc.iceGatheringState === 'complete') done();
+    }
+    pc.addEventListener('icegatheringstatechange', onStateChange);
+  });
+}
+
 type Panel = 'monitor' | 'connections' | 'invite';
 
 interface SignalPayload {
@@ -93,6 +109,7 @@ interface SignalPayload {
 export default function WatchPage() {
   const location = useLocation();
   const navigate = useNavigate();
+  const deviceId = new URLSearchParams(location.search).get('deviceId');
   const code = normalizeRoomCode(location.hash.slice(1));
   const codeOk = isValidRoomCode(code);
 
@@ -100,6 +117,7 @@ export default function WatchPage() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [muted, setMuted] = useState(true);
   const [talking, setTalking] = useState(false);
+  const [talkbackReady, setTalkbackReady] = useState(false);
   const [talkError, setTalkError] = useState<string | null>(null);
   const [roster, setRoster] = useState<Roster | null>(null);
   const [selfId, setSelfId] = useState<string | null>(null);
@@ -113,8 +131,10 @@ export default function WatchPage() {
 
   const sigRef = useRef<SignalingClient | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const talkPcRef = useRef<RTCPeerConnection | null>(null);
   const iceRef = useRef<IceServer[]>([]);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const talkCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const micRef = useRef<MediaStreamTrack | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -192,7 +212,7 @@ export default function WatchPage() {
   }, [status]);
 
   useEffect(() => {
-    if (!codeOk) return;
+    if (deviceId || !codeOk) return;
     saveWatchCode(code);
 
     const sig = new SignalingClient();
@@ -353,7 +373,210 @@ export default function WatchPage() {
       sigRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [code, codeOk]);
+  }, [code, codeOk, deviceId]);
+
+  useEffect(() => {
+    if (!deviceId) return;
+    let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let pc: RTCPeerConnection | null = null;
+    let mediaSessionId: string | null = null;
+    function releaseMediaSession() {
+      const sessionId = mediaSessionId;
+      mediaSessionId = null;
+      if (!sessionId) return;
+      void fetch(`/api/media/whep/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        keepalive: true,
+      }).then((response) => {
+        if (!response.ok && response.status !== 404) {
+          console.warn(`WHEP session cleanup returned HTTP ${response.status}.`);
+        }
+      }).catch(() => {
+        console.warn('WHEP session cleanup failed.');
+      });
+    }
+    const connect = async () => {
+      try {
+        const iceResponse = await fetch('/api/media/ice', { credentials: 'include' });
+        if (!iceResponse.ok) throw new Error('Authentication required.');
+        const iceBody = (await iceResponse.json()) as { iceServers: RTCIceServer[] };
+        pc = new RTCPeerConnection(rtcConfig(iceBody.iceServers));
+        pcRef.current = pc;
+        pc.addTransceiver('video', { direction: 'recvonly' });
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+        pc.ontrack = (event) => {
+          setRemoteStream(event.streams[0] ?? new MediaStream([event.track]));
+          setStatus('live');
+        };
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await waitForIceGathering(pc);
+        const response = await fetch(
+          `/api/media/whep?deviceId=${encodeURIComponent(deviceId)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/sdp' },
+            body: pc.localDescription?.sdp ?? '',
+            credentials: 'include',
+          },
+        );
+        if (!response.ok) throw new Error('Server media stream is not available.');
+        mediaSessionId = response.headers.get('X-DoggoCam-WHEP-Session');
+        if (!mediaSessionId) throw new Error('Server media session could not be tracked.');
+        await pc.setRemoteDescription({ type: 'answer', sdp: await response.text() });
+      } catch {
+        releaseMediaSession();
+        pc?.close();
+        if (pcRef.current === pc) pcRef.current = null;
+        if (active) {
+          setStatus('camera-offline');
+          retryTimer = setTimeout(() => void connect(), 5000);
+        }
+      }
+    };
+    void connect();
+    window.addEventListener('pagehide', releaseMediaSession);
+    return () => {
+      active = false;
+      window.removeEventListener('pagehide', releaseMediaSession);
+      releaseMediaSession();
+      if (retryTimer) clearTimeout(retryTimer);
+      pc?.close();
+      if (pcRef.current === pc) pcRef.current = null;
+      setRemoteStream(null);
+    };
+  }, [deviceId]);
+
+  useEffect(() => {
+    if (!deviceId) return;
+    const sig = new SignalingClient();
+    sigRef.current = sig;
+    let talkPc: RTCPeerConnection | null = null;
+
+    function closeTalkPc() {
+      const previous = talkPc;
+      talkPc = null;
+      talkPcRef.current = null;
+      talkCandidatesRef.current = [];
+      setTalkbackReady(false);
+      previous?.close();
+      if (micRef.current) {
+        micRef.current.stop();
+        micRef.current = null;
+      }
+      setTalking(false);
+    }
+
+    async function onTalkSignal(data: unknown) {
+      const payload = data as SignalPayload;
+      try {
+        if (payload.sdp?.type === 'offer') {
+          closeTalkPc();
+          const pc = new RTCPeerConnection(rtcConfig(iceRef.current as RTCIceServer[]));
+          talkPc = pc;
+          talkPcRef.current = pc;
+          pc.onicecandidate = (event) => {
+            if (talkPc === pc && event.candidate) {
+              sig.send({
+                t: 'signal-camera',
+                data: { candidate: event.candidate.toJSON() },
+              });
+            }
+          };
+          pc.onconnectionstatechange = () => {
+            if (talkPc !== pc) return;
+            setTalkbackReady(pc.connectionState === 'connected');
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+              closeTalkPc();
+            }
+          };
+          await pc.setRemoteDescription(payload.sdp);
+          if (talkPc !== pc) return;
+          for (const transceiver of pc.getTransceivers()) {
+            if (transceiver.receiver.track.kind === 'audio') {
+              transceiver.direction = 'sendonly';
+            }
+          }
+          for (const candidate of talkCandidatesRef.current) {
+            await pc.addIceCandidate(candidate);
+          }
+          talkCandidatesRef.current = [];
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          if (talkPc !== pc) return;
+          sig.send({ t: 'signal-camera', data: { sdp: pc.localDescription } });
+        } else if (payload.candidate) {
+          if (talkPc?.remoteDescription) {
+            await talkPc.addIceCandidate(payload.candidate);
+          } else {
+            talkCandidatesRef.current.push(payload.candidate);
+          }
+        }
+      } catch (cause) {
+        closeTalkPc();
+        setTalkError(cause instanceof Error ? cause.message : String(cause));
+      }
+    }
+
+    sig.onmessage = (msg) => {
+      switch (msg.t) {
+        case 'joined':
+          iceRef.current = msg.iceServers;
+          setSelfId(msg.peerId);
+          break;
+        case 'signal':
+          if (msg.from === 'camera') void onTalkSignal(msg.data);
+          break;
+        case 'roster':
+          setRoster(msg);
+          break;
+        case 'rejected':
+          if (msg.reason === 'forbidden') {
+            closeTalkPc();
+            setTalkError('Talk-back access is not authorized for this camera.');
+            sig.close();
+          } else {
+            setTalkError(`Talk-back could not connect (${msg.reason}).`);
+          }
+          break;
+        case 'camera-left':
+        case 'camera-restarted':
+          closeTalkPc();
+          break;
+        case 'kicked':
+          closeTalkPc();
+          sig.close();
+          setTalkError('Talk-back moved to another tab or window.');
+          break;
+        default:
+          break;
+      }
+    };
+    sig.onstatus = (status) => {
+      if (status === 'open') {
+        setTalkError(null);
+        sig.send({
+          t: 'join-device',
+          deviceId,
+          viewerId: loadOrCreateViewerId(),
+        });
+      } else if (status === 'closed') {
+        closeTalkPc();
+      }
+    };
+    sig.connect();
+    const onPageHide = () => sig.dropConnection();
+    window.addEventListener('pagehide', onPageHide);
+
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      sig.close();
+      closeTalkPc();
+      if (sigRef.current === sig) sigRef.current = null;
+    };
+  }, [deviceId]);
 
   useEffect(() => {
     if (videoRef.current && remoteStream) videoRef.current.srcObject = remoteStream;
@@ -378,7 +601,7 @@ export default function WatchPage() {
 
   async function talkStart() {
     setTalkError(null);
-    const pc = pcRef.current;
+    const pc = deviceId ? talkPcRef.current : pcRef.current;
     if (!pc) return;
     try {
       if (!micRef.current || micRef.current.readyState === 'ended') {
@@ -403,11 +626,11 @@ export default function WatchPage() {
     setTalking(false);
   }
 
-  if (!codeOk) {
+  if (!codeOk && !deviceId) {
     return (
       <div className="page">
         <h1>
-          <Link to="/">babymon</Link> · watch
+          <Link to="/">DoggoCam</Link> · watch
         </h1>
         <div className="card">
           <p className="muted">No valid camera code in this link.</p>
@@ -446,7 +669,7 @@ export default function WatchPage() {
       <div className={`chrome ${chromeShown ? '' : 'chromeHidden'}`} onPointerDown={poke}>
         <div className="chromeTop">
           <h1>
-            <Link to="/">babymon</Link> · watch
+            <Link to="/">DoggoCam</Link> · watch
           </h1>
           <div className="row">
             <button
@@ -524,7 +747,7 @@ export default function WatchPage() {
               </div>
             )}
 
-            {panel === 'invite' && status === 'live' && (
+            {panel === 'invite' && status === 'live' && !deviceId && (
               <div className="card">
                 <strong>Invite another viewer</strong>
                 <p className="muted">
@@ -561,21 +784,48 @@ export default function WatchPage() {
 
           {status === 'live' && !editingRoi && (
             <>
-              {talkError && (
-                <span style={{ color: 'var(--bad)', fontSize: '0.85rem' }}>
-                  Microphone unavailable: {talkError}
-                </span>
+              {!deviceId && (
+                <>
+                  {talkError && (
+                    <span style={{ color: 'var(--bad)', fontSize: '0.85rem' }}>
+                      Microphone unavailable: {talkError}
+                    </span>
+                  )}
+                  <button
+                    className={`talkBtn ${talking ? 'talking' : ''}`}
+                    onPointerDown={() => void talkStart()}
+                    onPointerUp={talkStop}
+                    onPointerLeave={talkStop}
+                    onPointerCancel={talkStop}
+                    onContextMenu={(e) => e.preventDefault()}
+                  >
+                    {talking ? 'Talking… release to stop' : '🎙 Hold to talk to baby'}
+                  </button>
+                </>
               )}
-              <button
-                className={`talkBtn ${talking ? 'talking' : ''}`}
-                onPointerDown={() => void talkStart()}
-                onPointerUp={talkStop}
-                onPointerLeave={talkStop}
-                onPointerCancel={talkStop}
-                onContextMenu={(e) => e.preventDefault()}
-              >
-                {talking ? 'Talking… release to stop' : '🎙 Hold to talk to baby'}
-              </button>
+              {deviceId && (
+                <>
+                  {talkError && (
+                    <span style={{ color: 'var(--bad)', fontSize: '0.85rem' }}>
+                      Microphone unavailable: {talkError}
+                    </span>
+                  )}
+                  {talkbackReady ? (
+                    <button
+                      className={`talkBtn ${talking ? 'talking' : ''}`}
+                      onPointerDown={() => void talkStart()}
+                      onPointerUp={talkStop}
+                      onPointerLeave={talkStop}
+                      onPointerCancel={talkStop}
+                      onContextMenu={(e) => e.preventDefault()}
+                    >
+                      {talking ? 'Talking… release to stop' : '🎙 Hold to talk to camera'}
+                    </button>
+                  ) : (
+                    <p className="muted">Talk-back is connecting…</p>
+                  )}
+                </>
+              )}
               <div className="chromeTabs">
                 <button
                   className={panel === 'monitor' ? 'active' : ''}
@@ -589,12 +839,14 @@ export default function WatchPage() {
                 >
                   Connections
                 </button>
-                <button
-                  className={panel === 'invite' ? 'active' : ''}
-                  onClick={() => togglePanel('invite')}
-                >
-                  Invite
-                </button>
+                {!deviceId && (
+                  <button
+                    className={panel === 'invite' ? 'active' : ''}
+                    onClick={() => togglePanel('invite')}
+                  >
+                    Invite
+                  </button>
+                )}
               </div>
             </>
           )}
