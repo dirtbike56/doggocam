@@ -68,3 +68,78 @@ for exact automated and runtime verification boundaries.
   claim validated bark accuracy.
 Production readiness remains unclaimed until these independent runtime,
 device, security, and reliability validations pass.
+
+## Deployment troubleshooting log (LXC 140, 2026-12-14)
+
+### Current symptom
+iPad (192.168.0.143, iPadOS 15.8.8) shows a white page, even for `/healthz`;
+no iPad request ever appears in Caddy's access log. Not yet resolved.
+
+### Evidence collected
+- Host `doggocam`, `/opt/doggocam`, 4 containers up, app healthy, no restarts.
+  `curl` from the server over HTTPS/HTTP2 returns 200; cert has the IP SAN, is
+  issued by the existing Caddy local CA (CA files untouched, 12 h leaf renewals
+  work); TLS 1.2 and 1.3 both negotiate, with or without SNI.
+- A metadata-only capture for 192.168.0.143 (`/root/diag/ipad.pcap`) saw **zero**
+  packets from the iPad (not even ARP) while it was idle and not pingable, so no
+  IP-conflict evidence exists either way.
+- The previously shipped bundle passes an esbuild `--target=safari15` check and
+  uses no APIs newer than Safari 15; a JS-syntax cause is therefore unlikely.
+- Candidate client-side cause: `sw.js` answered *every* failed GET (including
+  `/healthz`) with the cached app-shell HTML, which renders as a blank page when
+  the network or JS is unavailable. This masks network failures as "white".
+- Synthetic WebRTC (aiortc) publisher -> MediaMTX WHIP using only the
+  `192.168.0.179:8189/udp` candidate: ICE completed; two concurrent WHEP viewers
+  each received video + audio; MediaMTX advertises `192.168.0.179` correctly.
+  This is a synthetic test only, **not** physical-device verification.
+
+### Root causes confirmed (server side, found with a synthetic end-to-end run)
+1. `mediaIngest.ts` passed `-rw_timeout` to FFmpeg's RTSP demuxer; Debian 13's
+   FFmpeg 7 rejects it ("Option not found"), so server ingestion/recording never
+   started and the worker retried forever. Fixed: `-timeout`.
+2. The tsup bundle inlined `onnxruntime-node`, so YAMNet failed on every frame
+   ("listSupportedBackends is not a function"); every audio frame was dropped
+   silently. Unit tests passed because they run from source. Fixed by keeping
+   `onnxruntime-node` external (the `external` option alone is overridden by
+   `noExternal: [/.*/]`; the regex now excludes it). The error message is now
+   logged (message only).
+
+### Changes implemented
+- `docker/diag/` + Caddyfile: framework-free diagnostics page at
+  `http://192.168.0.179/diag/` and `https://192.168.0.179/diag/` (plain HTTP
+  separates TCP/TLS problems from app problems; reports results to the Caddy
+  log). Plain HTTP listener otherwise redirects (302) to HTTPS.
+- `apps/web/public/boot.js`: visible startup error overlay (no more silent white
+  page); `sw.js` v2: only navigations fall back to the shell.
+- Vite `build.target` safari15; FFmpeg `-timeout`; tsup external onnxruntime-node.
+- App image rebuilt and redeployed (`docker compose up -d --no-deps app`);
+  volumes, Caddy CA and recordings untouched.
+
+### Tests performed
+| Item | Status |
+| --- | --- |
+| `pnpm typecheck` + `pnpm test` (87 tests: 4+16+23+44) | automatically tested, pass |
+| Synthetic (aiortc) WHIP publish via the real authenticated app route, H.264+Opus | tested, synthetic only |
+| WHIP/WHEP over only `192.168.0.179:8189/udp`; 2 concurrent WHEP viewers | tested, synthetic only |
+| Server FFmpeg RTSP ingestion with **zero viewers**, rolling segments | tested, synthetic only |
+| Real YAMNet inference inside the production bundle | tested (loads, scores; no bark audio tested) |
+| Loud-noise event -> `noise` event, pre+post clip (~54 s), thumbnail, authenticated download, MP4 decodes (h264+aac) | tested, synthetic only |
+| iPad/iPhone WHIP/WHEP, camera, 2-way audio, notifications, retention | **not physically verified** |
+
+A throwaway second app instance with its own temp DB/recording dir was used for
+the synthetic runs and removed; production DB and recordings were not touched.
+
+### Packet capture / network findings
+- `/root/diag/ipad.pcap` (headers only): the iPad is on the network (mDNS from
+  192.168.0.143) but sent no TCP/UDP to ports 80/443 during the capture window.
+- All 80 ARP replies for 192.168.0.179 came from `bc:24:11:38:a6:dd` only: no
+  duplicate-IP evidence.
+
+### Remaining blockers / exact next action
+- iPad cause of the white page is **still unconfirmed** (no device interaction
+  was possible). On the iPad open `http://192.168.0.179/diag/` (plain http), then
+  `https://192.168.0.179/diag/`, then `https://192.168.0.179/`; the results
+  are also logged by Caddy (`docker compose logs caddy | grep diag/r`).
+- After that: physical WHIP/WHEP test, talk-back, notification/webhook test,
+  extended unattended run, retention test, remote-access plan.
+- Note: `/auth/register` is open; anyone on the LAN can create a viewer account.

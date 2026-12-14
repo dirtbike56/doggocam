@@ -130,7 +130,7 @@ export class MediaIngestManager {
       'error',
       '-rtsp_transport',
       'tcp',
-      '-rw_timeout',
+      '-timeout', // FFmpeg 7's RTSP demuxer rejects -rw_timeout
       '5000000',
       '-i',
       sourceUrl,
@@ -204,8 +204,11 @@ export class MediaIngestManager {
         try {
           await worker.pipeline.ingestAudio(frame.samples, frame.capturedAt);
           await worker.pipeline.flush(Date.now());
-        } catch {
-          console.error('Server audio analysis failed; monitoring will retry with the next frame.');
+        } catch (error) {
+          console.error(
+            'Server audio analysis failed; monitoring will retry with the next frame:',
+            error instanceof Error ? error.message : 'unknown error',
+          );
         }
       }
     } finally {

@@ -1,3 +1,34 @@
+{
+    default_sni {$PUBLIC_HOST}
+}
+
+# Plain-HTTP listener: serves the diagnostics page (to separate TCP/TLS
+# problems from app problems) and redirects everything else to HTTPS.
+http://{$PUBLIC_HOST} {
+    log
+    handle /diag/r {
+        respond 204
+    }
+    handle /diag/* {
+        root * /srv
+        file_server
+    }
+    handle {
+        redir https://{host}{uri} 302
+    }
+}
+
 {$PUBLIC_HOST} {
-	reverse_proxy app:8080
+    tls internal
+    log
+    handle /diag/r {
+        respond 204
+    }
+    handle /diag/* {
+        root * /srv
+        file_server
+    }
+    handle {
+        reverse_proxy app:8080
+    }
 }

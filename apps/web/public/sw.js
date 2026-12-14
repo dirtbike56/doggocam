@@ -1,4 +1,4 @@
-const CACHE = 'doggocam-shell-v1';
+const CACHE = 'doggocam-shell-v2';
 const SHELL = ['/', '/manifest.webmanifest', '/favicon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -19,7 +19,12 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET' || new URL(event.request.url).origin !== self.location.origin) {
     return;
   }
+  // Only page navigations may fall back to the cached app shell; API, JSON and
+  // asset requests must fail visibly instead of returning HTML.
+  const shellFallback = event.request.mode === 'navigate';
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request).then((cached) => cached ?? caches.match('/'))),
+    fetch(event.request).catch(() =>
+      caches.match(event.request).then((cached) => cached ?? (shellFallback ? caches.match('/') : Response.error())),
+    ),
   );
 });

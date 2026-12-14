@@ -1,6 +1,7 @@
 # Build the web app and the (fully bundled) server, ship both in one image.
 FROM node:24-trixie-slim AS build
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+ENV ONNXRUNTIME_NODE_INSTALL=skip
 RUN corepack enable
 WORKDIR /repo
 

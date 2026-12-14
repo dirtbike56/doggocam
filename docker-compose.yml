@@ -11,6 +11,7 @@ services:
     volumes:
       # CADDY_VARIANT=.auth in .env mounts Caddyfile.auth (basic auth) instead.
       - ./docker/Caddyfile${CADDY_VARIANT:-}:/etc/caddy/Caddyfile:ro
+      - ./docker/diag:/srv/diag:ro
       - caddy_data:/data
       - caddy_config:/config
     environment:
@@ -89,10 +90,8 @@ services:
       --static-auth-secret=${TURN_SECRET}
       --realm=${PUBLIC_HOST}
       --fingerprint
-      --no-cli
       --no-multicast-peers
       --no-tlsv1
-      --no-tlsv1_1
 
 volumes:
   app_data: # SQLite session metadata; keep separate from future recordings

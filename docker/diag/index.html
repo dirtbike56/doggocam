@@ -1,0 +1,138 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DoggoCam diagnostics</title>
+<style>
+body{font:16px -apple-system,Helvetica,Arial,sans-serif;margin:16px;background:#fff;color:#111}
+h1{font-size:20px}
+.row{padding:6px 0;border-bottom:1px solid #ddd;word-break:break-word}
+.ok{color:#0a7d22;font-weight:bold}
+.bad{color:#c00;font-weight:bold}
+.wait{color:#888}
+button{font-size:17px;padding:10px 14px;margin:8px 8px 0 0}
+</style>
+</head>
+<body>
+<h1>DoggoCam diagnostics</h1>
+<p>No credentials or personal data are collected. Results are sent to the server as short key/value pairs.</p>
+<div id="out"></div>
+<button id="reset">Reset: remove service workers and caches</button>
+<button id="rerun">Run again</button>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var scheme = location.protocol.replace(':', '');
+  var host = location.hostname;
+  var rows = {};
+
+  function report(key, ok, detail) {
+    var row = rows[key];
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'row';
+      out.appendChild(row);
+      rows[key] = row;
+    }
+    row.innerHTML = '';
+    var s = document.createElement('span');
+    s.className = ok === null ? 'wait' : ok ? 'ok' : 'bad';
+    s.appendChild(document.createTextNode(ok === null ? 'WAIT' : ok ? 'OK' : 'FAIL'));
+    row.appendChild(s);
+    row.appendChild(document.createTextNode(' ' + key + (detail ? ': ' + detail : '')));
+    if (ok !== null) {
+      try {
+        var img = new Image();
+        var q = 'k=' + encodeURIComponent(key) + '&ok=' + (ok ? 1 : 0) + '&d=' + encodeURIComponent(String(detail || '').slice(0, 120)) + '&s=' + scheme + '&t=' + new Date().getTime();
+        img.src = location.protocol + '//' + location.host + '/diag/r?' + q;
+      } catch (e) {}
+    }
+  }
+
+  function run() {
+    out.innerHTML = '';
+    rows = {};
+    report('page loaded over', true, scheme + ' ' + navigator.userAgent.replace(/^Mozilla\/5.0 /, ''));
+    report('secure context', window.isSecureContext === true, String(window.isSecureContext));
+    report('getUserMedia', !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia), '');
+    report('RTCPeerConnection', typeof window.RTCPeerConnection === 'function' || typeof window.webkitRTCPeerConnection === 'function', '');
+    report('WebSocket', typeof window.WebSocket === 'function', '');
+    report('serviceWorker API', 'serviceWorker' in navigator, '');
+    report('localStorage', (function () { try { localStorage.setItem('dc', '1'); localStorage.removeItem('dc'); return true; } catch (e) { return false; } })(), '');
+    report('cookies enabled', navigator.cookieEnabled === true, '');
+    report('ES module support', 'noModule' in document.createElement('script'), '');
+    try { new Function('var a={b:1}; return a?.b ?? 2;')(); report('syntax ?. and ??', true, ''); } catch (e) { report('syntax ?. and ??', false, String(e)); }
+    try { new Function('var a={}; a.b ||= 1; a.c ??= 2; return a;')(); report('syntax logical assignment', true, ''); } catch (e) { report('syntax logical assignment', false, String(e)); }
+    try { new Function('class A{static x=1; #p=1; static{ A.y=2 }}; return A;')(); report('syntax class static block', true, ''); } catch (e) { report('syntax class static block (Safari 16.4+)', false, String(e)); }
+
+    if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+      navigator.serviceWorker.getRegistrations().then(function (regs) {
+        report('service worker registrations', regs.length === 0, String(regs.length));
+      }, function (e) { report('service worker registrations', false, String(e)); });
+    }
+
+    if (scheme === 'http') {
+      report('HTTPS reachable and trusted', null, 'testing');
+      var s = document.createElement('script');
+      s.onload = function () { report('HTTPS reachable and trusted', true, 'script loaded from https://' + host); };
+      s.onerror = function () { report('HTTPS reachable and trusted', false, 'could not load https://' + host + '/diag/ping.js (TCP, TLS, or certificate trust failure)'); };
+      s.src = 'https://' + host + '/diag/ping.js?t=' + new Date().getTime();
+      document.body.appendChild(s);
+      return;
+    }
+
+    report('fetch /healthz', null, 'testing');
+    var x = new XMLHttpRequest();
+    x.open('GET', '/healthz?diag=1');
+    x.onload = function () { report('fetch /healthz', x.status === 200, 'HTTP ' + x.status + ' ' + x.responseText.slice(0, 80)); };
+    x.onerror = function () { report('fetch /healthz', false, 'network error'); };
+    x.send();
+
+    report('app index.html + bundle', null, 'testing');
+    var y = new XMLHttpRequest();
+    y.open('GET', '/?diag=1');
+    y.onload = function () {
+      var m = /src="(\/assets\/[^"]+\.js)"/.exec(y.responseText);
+      if (!m) { report('app index.html + bundle', false, 'HTTP ' + y.status + ', no bundle reference'); return; }
+      var z = new XMLHttpRequest();
+      z.open('GET', m[1]);
+      z.onload = function () { report('app index.html + bundle', z.status === 200, 'bundle HTTP ' + z.status + ', ' + z.responseText.length + ' bytes'); };
+      z.onerror = function () { report('app index.html + bundle', false, 'bundle network error'); };
+      z.send();
+    };
+    y.onerror = function () { report('app index.html + bundle', false, 'network error'); };
+    y.send();
+
+    report('WebSocket /ws', null, 'testing');
+    try {
+      var ws = new WebSocket('wss://' + location.host + '/ws');
+      var done = false;
+      var timer = setTimeout(function () { if (!done) { done = true; report('WebSocket /ws', false, 'timeout'); try { ws.close(); } catch (e) {} } }, 8000);
+      ws.onopen = function () { if (!done) { done = true; clearTimeout(timer); report('WebSocket /ws', true, 'opened'); ws.close(); } };
+      ws.onerror = function () { if (!done) { done = true; clearTimeout(timer); report('WebSocket /ws', false, 'error'); } };
+    } catch (e) { report('WebSocket /ws', false, String(e)); }
+  }
+
+  document.getElementById('rerun').onclick = run;
+  document.getElementById('reset').onclick = function () {
+    var tasks = [];
+    if ('serviceWorker' in navigator && navigator.serviceWorker.getRegistrations) {
+      tasks.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+        return Promise.all(regs.map(function (r) { return r.unregister(); }));
+      }));
+    }
+    if (window.caches && caches.keys) {
+      tasks.push(caches.keys().then(function (keys) {
+        return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+      }));
+    }
+    Promise.all(tasks).then(function () { report('reset', true, 'service workers and caches cleared'); run(); }, function (e) { report('reset', false, String(e)); });
+  };
+
+  window.onerror = function (msg) { report('script error', false, String(msg)); };
+  run();
+})();
+</script>
+</body>
+</html>
