@@ -25,6 +25,23 @@ describe('recording retention', () => {
     }
   });
 
+  it('never expires favorited events (clip and thumbnail)', () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'doggocam-favorites-'));
+    try {
+      const oldTime = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      for (const name of ['saved.mp4', 'saved.jpg', 'dropped.mp4']) {
+        writeFileSync(path.join(directory, name), 'x');
+        utimesSync(path.join(directory, name), oldTime, oldTime);
+      }
+      expect(cleanupRecordings(directory, 7, Date.now(), new Set(['saved']))).toBe(1);
+      expect(existsSync(path.join(directory, 'saved.mp4'))).toBe(true);
+      expect(existsSync(path.join(directory, 'saved.jpg'))).toBe(true);
+      expect(existsSync(path.join(directory, 'dropped.mp4'))).toBe(false);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('runs configured cleanup on its interval and can be stopped', () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'doggocam-scheduled-retention-'));
     let runCleanup: (() => void) | undefined;

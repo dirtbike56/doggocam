@@ -35,6 +35,12 @@ function send(socket: PeerSocket, msg: ServerToClient): void {
   }
 }
 
+/** Lets the media layer follow camera sessions and own offline/online alerts. */
+export interface CameraEvents {
+  hosted(deviceId: string, sessionId: string): void;
+  closed(deviceId: string, sessionId: string): void;
+}
+
 /**
  * Room-scoped signaling relay. Transport-agnostic: the WS adapter hands each
  * connection to `connect()` and forwards raw messages / close events.
@@ -50,6 +56,7 @@ export class SignalingHub {
     private readonly sessions?: SessionStore,
     private readonly now: () => number = Date.now,
     private readonly notifications?: NotificationService,
+    private readonly cameraEvents?: CameraEvents,
   ) {}
 
   connect(socket: PeerSocket, ip: string, userId: string | null = null): Connection {
@@ -155,6 +162,7 @@ export class SignalingHub {
       });
     }
     this.broadcastRoster(room);
+    if (room.deviceId) this.cameraEvents?.hosted(room.deviceId, room.sessionId);
   }
 
   private handleJoin(conn: Connection, code: string, viewerId: string | null): void {
@@ -316,10 +324,14 @@ export class SignalingHub {
         : conn.room.ownerUserId
           ? [conn.room.ownerUserId]
           : [];
-      void this.notifications?.sendMany(recipients, 'disconnect', {
-        sessionId: conn.room.sessionId,
-        occurredAt: new Date(this.now()).toISOString(),
-      });
+      if (this.cameraEvents && conn.room.deviceId) {
+        this.cameraEvents.closed(conn.room.deviceId, conn.room.sessionId);
+      } else {
+        void this.notifications?.sendMany(recipients, 'disconnect', {
+          sessionId: conn.room.sessionId,
+          occurredAt: new Date(this.now()).toISOString(),
+        });
+      }
     } else if (conn.role === 'viewer' && conn.peerId) {
       this.sessions?.viewerDisconnected(
         conn.room.sessionId,

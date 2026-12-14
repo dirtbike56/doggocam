@@ -11,7 +11,16 @@ import { sessionStoreFromEnv } from './sessionStore.js';
 import { getStorageHealth } from './storage.js';
 import { cleanupRecordings, recordingUploadLimit, saveRecording } from './recordings.js';
 import { mintIceServers, turnConfigFromEnv } from './turn.js';
-import { NotificationService } from './notifications.js';
+import { NotificationService, type NotificationKind } from './notifications.js';
+import {
+  NOTIFICATION_KINDS,
+  type DeviceSettings,
+  type EventClassification,
+  type NotificationPreferencesPatch,
+  type Sensitivity,
+  type StoredEvent,
+} from './sessionStore.js';
+import { getClassifierStatus } from './yamnet.js';
 import { MediaIngestManager } from './mediaIngest.js';
 import { WHEPSessionRegistry } from './whepSessions.js';
 import {
@@ -26,6 +35,7 @@ export function buildApp() {
   const rooms = new RoomRegistry();
   const limiter = new RateLimiter();
   const authLimiter = new RateLimiter(10, 0.1);
+  const testLimiter = new RateLimiter(3, 0.05);
   const sessions = sessionStoreFromEnv();
   const auth = new AuthService(sessions);
   const recordingsDirectory = process.env.RECORDINGS_DIR ?? './data/recordings';
@@ -34,7 +44,47 @@ export function buildApp() {
   const mediaIngest = new MediaIngestManager(sessions, notifications, recordingsDirectory);
   const whepSessions = new WHEPSessionRegistry(sessions);
   const turnConfig = turnConfigFromEnv();
-  const hub = new SignalingHub(rooms, limiter, turnConfig, sessions, Date.now, notifications);
+  const hub = new SignalingHub(rooms, limiter, turnConfig, sessions, Date.now, notifications, {
+    hosted: (deviceId, sessionId) => {
+      if (mediaIngest.hasWorker(deviceId)) mediaIngest.setSession(deviceId, sessionId);
+      else mediaIngest.presence.online(deviceId, sessionId);
+    },
+    closed: (deviceId, sessionId) => {
+      // With a live media worker, "audio stopped" is the authoritative offline signal.
+      if (!mediaIngest.hasWorker(deviceId)) mediaIngest.presence.offline(deviceId, sessionId, false);
+    },
+  });
+
+  function serializeEvent(event: StoredEvent) {
+    const recording = recordingInfo(recordingsDirectory, event.id);
+    const ageMs = Date.now() - Date.parse(event.occurredAt);
+    let recordingStatus: 'ready' | 'recording' | 'processing' | 'failed' | 'expired' | 'unavailable' | 'none';
+    if (event.classification === 'system') recordingStatus = 'none';
+    else if (recording) recordingStatus = 'ready';
+    else if (event.recordingStatus === 'failed') recordingStatus = 'failed';
+    else if (event.recordingStatus === 'ready') recordingStatus = 'expired';
+    else if (mediaIngest.isEventActive(event.id)) recordingStatus = 'recording';
+    else if (ageMs < 10 * 60_000) recordingStatus = 'processing';
+    else recordingStatus = 'unavailable';
+    return {
+      id: event.id,
+      sessionId: event.sessionId,
+      deviceId: event.deviceId,
+      classification: event.classification,
+      occurredAt: event.occurredAt,
+      durationMs: event.durationMs,
+      confidence: event.confidence,
+      engine: event.engine,
+      favorite: event.favorite,
+      viewed: event.viewed,
+      markers: event.markers,
+      recordingStatus,
+      recordingError: event.recordingError,
+      hasRecording: recording !== null,
+      hasThumbnail: thumbnailPath(recordingsDirectory, event.id) !== null,
+      recordingExtension: recording?.mimeType === 'video/mp4' ? 'mp4' : recording ? 'webm' : null,
+    };
+  }
 
   const app = new Hono<{ Bindings: Bindings }>();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
@@ -142,7 +192,10 @@ export function buildApp() {
   app.get('/api/notifications/preferences', (c) => {
     const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
     if (!user) return c.json({ error: 'unauthorized' }, 401);
-    return c.json({ preferences: notifications.preferences(user.id) });
+    return c.json({
+      preferences: notifications.preferences(user.id),
+      webhookConfigured: notifications.webhookConfigured,
+    });
   });
 
   app.patch('/api/notifications/preferences', async (c) => {
@@ -154,11 +207,155 @@ export function buildApp() {
     } catch {
       return c.json({ error: 'invalid JSON' }, 400);
     }
-    if (!isNotificationPreferences(body)) {
-      return c.json({ error: 'invalid preferences' }, 400);
+    const patch = parseNotificationPatch(body);
+    if (!patch) return c.json({ error: 'invalid preferences' }, 400);
+    return c.json({ preferences: notifications.updatePreferences(user.id, patch) });
+  });
+
+  app.post('/api/notifications/test', async (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    if (!testLimiter.allow(user.id)) return c.json({ error: 'too many attempts' }, 429);
+    const outcome = await notifications.send(user.id, 'bark', { test: true });
+    return c.json({ outcome });
+  });
+
+  app.get('/api/notifications/deliveries', (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    return c.json({ deliveries: sessions.listDeliveries(user.id, 30) });
+  });
+
+  app.get('/api/diagnostics/classifier', (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    return c.json({
+      classifier: getClassifierStatus(),
+      motion: { engine: 'frame-difference', note: 'Heuristic pixel comparison, not machine learning.' },
+      noise: { engine: 'adaptive-threshold', note: 'Statistical level detector, not machine learning.' },
+      activeMediaWorkers: mediaIngest.activeCount,
+    });
+  });
+
+  app.get('/api/devices/:id/settings', (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const deviceId = c.req.param('id');
+    if (!isDeviceId(deviceId) || (user.role !== 'admin' && !sessions.canAccessDevice(deviceId, user.id))) {
+      return c.json({ error: 'forbidden' }, 403);
     }
-    sessions.setNotificationPreferences(user.id, body);
-    return c.json({ preferences: body });
+    return c.json({ settings: sessions.getDeviceSettings(deviceId) });
+  });
+
+  app.patch('/api/devices/:id/settings', async (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const deviceId = c.req.param('id');
+    // Detection settings change what is recorded, so only the owner (or an admin) may edit them.
+    if (!isDeviceId(deviceId) || (user.role !== 'admin' && !sessions.deviceOwnedBy(deviceId, user.id))) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'invalid JSON' }, 400);
+    }
+    const current = sessions.getDeviceSettings(deviceId);
+    const next = parseDeviceSettingsPatch(body, current);
+    if (!next) return c.json({ error: 'invalid settings' }, 400);
+    sessions.setDeviceSettings(deviceId, next);
+    return c.json({ settings: next });
+  });
+
+  app.get('/api/activity', (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const all = user.role === 'admin';
+    const type = c.req.query('type');
+    if (type !== undefined && !['bark', 'noise', 'motion', 'system'].includes(type)) {
+      return c.json({ error: 'invalid type' }, 400);
+    }
+    const sessionId = c.req.query('sessionId');
+    const deviceId = c.req.query('deviceId');
+    const before = c.req.query('before');
+    if (before !== undefined && Number.isNaN(Date.parse(before))) {
+      return c.json({ error: 'invalid before' }, 400);
+    }
+    const limit = Number(c.req.query('limit') ?? 100);
+    const counts = sessions.sessionEventCounts();
+    const sessionList = sessions
+      .listSessions(all ? undefined : user.id)
+      .slice(0, 200)
+      .map((session) => ({
+        ...session,
+        counts: counts.get(session.id) ?? { noise: 0, bark: 0, motion: 0, system: 0 },
+      }));
+    const events = sessions
+      .queryActivity(user.id, {
+        all,
+        sessionId: sessionId || undefined,
+        deviceId: deviceId || undefined,
+        type: type as EventClassification | undefined,
+        favoritesOnly: c.req.query('favorites') === '1',
+        before: before || undefined,
+        limit: Number.isFinite(limit) ? limit : 100,
+      })
+      .map(serializeEvent);
+    return c.json({
+      sessions: sessionList,
+      events,
+      unviewed: sessions.countUnviewed(user.id, all),
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/activity/viewed-all', (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    return c.json({ marked: sessions.markAllViewed(user.id, user.role === 'admin') });
+  });
+
+  app.get('/api/events/:id', (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const eventId = c.req.param('id');
+    if (!sessions.eventOwner(eventId) || (user.role !== 'admin' && !sessions.eventAccessibleBy(eventId, user.id))) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const event = sessions.getEvent(eventId, user.id);
+    if (!event) return c.json({ error: 'event not found' }, 404);
+    return c.json({ event: serializeEvent(event), markers: sessions.listMarkers(eventId) });
+  });
+
+  app.post('/api/events/:id/viewed', (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const eventId = c.req.param('id');
+    if (!sessions.eventOwner(eventId) || (user.role !== 'admin' && !sessions.eventAccessibleBy(eventId, user.id))) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    sessions.markEventViewed(eventId, user.id);
+    return c.body(null, 204);
+  });
+
+  app.put('/api/events/:id/favorite', async (c) => {
+    const user = auth.resolve(readSessionCookie(c.req.header('cookie')));
+    if (!user) return c.json({ error: 'unauthorized' }, 401);
+    const eventId = c.req.param('id');
+    if (!sessions.eventOwner(eventId) || (user.role !== 'admin' && !sessions.eventAccessibleBy(eventId, user.id))) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'invalid JSON' }, 400);
+    }
+    const favorite = (body as { favorite?: unknown } | null)?.favorite;
+    if (typeof favorite !== 'boolean') return c.json({ error: 'invalid favorite' }, 400);
+    sessions.setEventFavorite(eventId, favorite);
+    return c.json({ favorite });
   });
 
   app.post('/api/media/whip', async (c) => {
@@ -359,15 +556,7 @@ export function buildApp() {
     if (user.role !== 'admin' && !sessions.sessionAccessibleBy(c.req.param('id'), user.id)) {
       return c.json({ error: 'forbidden' }, 403);
     }
-    const events = sessions.listEvents(c.req.param('id')).map((event) => {
-      const recording = recordingInfo(recordingsDirectory, event.id);
-      return {
-        ...event,
-        hasRecording: recording !== null,
-        hasThumbnail: thumbnailPath(recordingsDirectory, event.id) !== null,
-        recordingExtension: recording?.mimeType === 'video/mp4' ? 'mp4' : recording ? 'webm' : null,
-      };
-    });
+    const events = sessions.listEvents(c.req.param('id'), user.id).map(serializeEvent);
     return c.json({ events });
   });
 
@@ -383,7 +572,7 @@ export function buildApp() {
     if (!user) return c.json({ error: 'unauthorized' }, 401);
     if (user.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
     try {
-      return c.json({ removed: cleanupRecordings(recordingsDirectory) });
+      return c.json({ removed: cleanupRecordings(recordingsDirectory, undefined, undefined, sessions.favoriteEventIds()) });
     } catch {
       return c.json({ error: 'cleanup failed' }, 500);
     }
@@ -525,18 +714,85 @@ function requestIp(forwardedFor: string | undefined): string {
   return forwardedFor?.split(',')[0]?.trim() || 'unknown';
 }
 
-function isNotificationPreferences(value: unknown): value is {
-  noise: boolean;
-  bark: boolean;
-  disconnect: boolean;
-} {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate.noise === 'boolean' &&
-    typeof candidate.bark === 'boolean' &&
-    typeof candidate.disconnect === 'boolean'
-  );
+const SENSITIVITIES: Sensitivity[] = ['low', 'medium', 'high'];
+
+function isClock(value: unknown): value is string {
+  return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+
+function isTimezone(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Strictly validates a partial preferences update; unknown keys are rejected. */
+function parseNotificationPatch(value: unknown): NotificationPreferencesPatch | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const input = value as Record<string, unknown>;
+  const patch: NotificationPreferencesPatch = {};
+  for (const [key, entry] of Object.entries(input)) {
+    if ((NOTIFICATION_KINDS as readonly string[]).includes(key)) {
+      if (typeof entry !== 'boolean') return null;
+      (patch as Record<string, boolean>)[key] = entry;
+    } else if (key === 'cooldownsSec') {
+      if (!entry || typeof entry !== 'object') return null;
+      const cooldowns: Partial<Record<NotificationKind, number>> = {};
+      for (const [kind, seconds] of Object.entries(entry as Record<string, unknown>)) {
+        if (
+          !(NOTIFICATION_KINDS as readonly string[]).includes(kind) ||
+          typeof seconds !== 'number' ||
+          !Number.isInteger(seconds) ||
+          seconds < 0 ||
+          seconds > 86_400
+        ) {
+          return null;
+        }
+        cooldowns[kind as NotificationKind] = seconds;
+      }
+      patch.cooldownsSec = cooldowns;
+    } else if (key === 'quietHours') {
+      if (!entry || typeof entry !== 'object') return null;
+      const quiet = entry as Record<string, unknown>;
+      const next: NonNullable<NotificationPreferencesPatch['quietHours']> = {};
+      for (const [field, fieldValue] of Object.entries(quiet)) {
+        if (field === 'enabled' && typeof fieldValue === 'boolean') next.enabled = fieldValue;
+        else if ((field === 'start' || field === 'end') && isClock(fieldValue)) next[field] = fieldValue;
+        else return null;
+      }
+      patch.quietHours = next;
+    } else if (key === 'timezone') {
+      if (!isTimezone(entry)) return null;
+      patch.timezone = entry;
+    } else {
+      return null;
+    }
+  }
+  return patch;
+}
+
+function parseDeviceSettingsPatch(value: unknown, current: DeviceSettings): DeviceSettings | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const next: DeviceSettings = {
+    noise: { ...current.noise },
+    bark: { ...current.bark },
+    motion: { ...current.motion },
+  };
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key !== 'noise' && key !== 'bark' && key !== 'motion') return null;
+    if (!entry || typeof entry !== 'object') return null;
+    for (const [field, fieldValue] of Object.entries(entry as Record<string, unknown>)) {
+      if (field === 'enabled' && typeof fieldValue === 'boolean') next[key].enabled = fieldValue;
+      else if (field === 'sensitivity' && SENSITIVITIES.includes(fieldValue as Sensitivity)) {
+        next[key].sensitivity = fieldValue as Sensitivity;
+      } else return null;
+    }
+  }
+  return next;
 }
 
 function isDeviceId(value: string | undefined): value is string {

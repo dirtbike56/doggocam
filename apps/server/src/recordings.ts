@@ -120,6 +120,7 @@ export function cleanupRecordings(
   directory: string,
   retentionDays = Number(process.env.RECORDING_RETENTION_DAYS ?? 7),
   now = Date.now(),
+  protectedEventIds: ReadonlySet<string> = new Set(),
 ): number {
   if (!Number.isFinite(retentionDays) || retentionDays < 1) {
     throw new Error('retention must be at least one day');
@@ -128,6 +129,8 @@ export function cleanupRecordings(
   let removed = 0;
   for (const filename of readdirSync(directory)) {
     if (!/\.(webm|mp4|jpg)$/.test(filename)) continue;
+    // Favorites are kept permanently (clip and thumbnail).
+    if (protectedEventIds.has(filename.replace(/\.[^.]+$/, ''))) continue;
     const fullPath = path.join(directory, filename);
     const stats = statSync(fullPath);
     if (stats.isFile() && stats.mtimeMs < cutoff) {
@@ -143,6 +146,7 @@ export function startRecordingCleanup(
   intervalMs = Number(process.env.RECORDING_CLEANUP_INTERVAL_MS ?? 0),
   retentionDays = Number(process.env.RECORDING_RETENTION_DAYS ?? 7),
   schedule: CleanupSchedule = setInterval,
+  protectedEventIds: () => ReadonlySet<string> = () => new Set(),
 ): () => void {
   if (
     !Number.isSafeInteger(intervalMs) ||
@@ -158,7 +162,7 @@ export function startRecordingCleanup(
   mkdirSync(directory, { recursive: true });
   const timer = schedule(() => {
     try {
-      const removed = cleanupRecordings(directory, retentionDays);
+      const removed = cleanupRecordings(directory, retentionDays, Date.now(), protectedEventIds());
       if (removed > 0) console.info(`Scheduled recording cleanup removed ${removed} files.`);
     } catch (error) {
       console.error('Scheduled recording cleanup failed.', error);

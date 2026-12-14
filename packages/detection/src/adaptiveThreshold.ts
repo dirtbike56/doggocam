@@ -30,11 +30,16 @@ export class AdaptiveThreshold {
   private initialized = false;
   private loudStreak = 0;
   private readonly alpha: number;
-  private readonly opts: AdaptiveThresholdOptions;
+  private opts: AdaptiveThresholdOptions;
 
   constructor(opts: AdaptiveThresholdOptions = DEFAULT_NOISE_OPTIONS) {
     this.opts = opts;
     this.alpha = 1 - Math.pow(0.5, 1 / opts.baselineHalfLife);
+  }
+
+  /** Retunes sensitivity in place, keeping the learned ambient baseline. */
+  setSigmas(sigmas: number): void {
+    this.opts = { ...this.opts, sigmas };
   }
 
   /** Returns true when this sample completes a triggering streak. */

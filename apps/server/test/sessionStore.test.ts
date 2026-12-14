@@ -43,21 +43,26 @@ describe('SessionStore', () => {
   it('stores notification preferences per user', () => {
     const store = new SessionStore(':memory:');
     store.createUser('user-a', 'a@example.test', 'hash', 'viewer');
-    expect(store.getNotificationPreferences('user-a')).toEqual({
+    expect(store.getNotificationPreferences('user-a')).toMatchObject({
       noise: true,
       bark: true,
+      motion: true,
       disconnect: true,
+      reconnect: true,
+      recordingFailure: true,
     });
     store.setNotificationPreferences('user-a', {
       noise: false,
-      bark: true,
       disconnect: false,
+      cooldownsSec: { bark: 120 },
+      quietHours: { enabled: true },
     });
-    expect(store.getNotificationPreferences('user-a')).toEqual({
-      noise: false,
-      bark: true,
-      disconnect: false,
-    });
+    const saved = store.getNotificationPreferences('user-a');
+    expect(saved).toMatchObject({ noise: false, bark: true, disconnect: false, motion: true });
+    // Partial updates merge instead of resetting sibling settings.
+    expect(saved.cooldownsSec.bark).toBe(120);
+    expect(saved.cooldownsSec.noise).toBe(30);
+    expect(saved.quietHours).toEqual({ enabled: true, start: '22:00', end: '07:00' });
     store.close();
   });
 

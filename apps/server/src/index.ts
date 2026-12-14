@@ -3,9 +3,13 @@ import { buildApp } from './app.js';
 import { startRecordingCleanup } from './recordings.js';
 
 const port = Number(process.env.PORT ?? 8080);
-const { app, injectWebSocket, mediaIngest, hub } = buildApp();
+const { app, injectWebSocket, mediaIngest, hub, sessions } = buildApp();
 const stopRecordingCleanup = startRecordingCleanup(
   process.env.RECORDINGS_DIR ?? './data/recordings',
+  undefined,
+  undefined,
+  undefined,
+  () => sessions.favoriteEventIds(),
 );
 
 const server = serve({ fetch: app.fetch, port }, (info) => {
