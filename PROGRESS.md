@@ -143,3 +143,22 @@ the synthetic runs and removed; production DB and recordings were not touched.
 - After that: physical WHIP/WHEP test, talk-back, notification/webhook test,
   extended unattended run, retention test, remote-access plan.
 - Note: `/auth/register` is open; anyone on the LAN can create a viewer account.
+
+### Update 2026-12-14 04:00 UTC: first iPad traffic observed
+- Build cache pruned (`docker builder prune -f`): root disk 76% -> 41%; images,
+  volumes, containers and recordings untouched.
+- Capture replaced with a bounded, IP-independent one: `/root/diag/diag.pcap0-3`
+  (5 MB x 4 rotating, headers only, 4 h limit), filtered to the LAN, to this server's
+  ports 80/443/8189, DHCP and ARP. It does not depend on the iPad keeping 192.168.0.143.
+- iPad (192.168.0.143, MAC 62:e3:b4:1f:e0:63, private address) was reachable again
+  and, at 03:58:45-48, opened several TCP connections to 192.168.0.179:443.
+  Each sent a ClientHello (517 B), received the server flight (~1.4 KB, includes
+  the cert chain), ACKed it, then closed with FIN after 0.4-2 s **without sending
+  any further TLS data**. Caddy logged no request. No traffic to port 80.
+  => TCP works; the failure is in the TLS handshake on the client side
+  (most likely the iPad not accepting the certificate chain), not in routing/IP conflict.
+- Server side verified: leaf (SAN IP 192.168.0.179, valid to 12:21 UTC, renews automatically) chains
+  correctly to the current root (`openssl verify` OK). Root: "Caddy Local Authority -
+  2026 ECC Root", SHA-256 9B:94:6A:C2:23:25:EF:14:B9:16:92:28:61:1B:8A:84:6D:B6:F5:AA:EE:10:40:6B:A9:DA:7B:37:0B:90:78:CF.
+- Not yet established: whether the root installed on the iPad matches that
+  fingerprint, whether it is enabled under Certificate Trust Settings, and whether the iPad clock is correct.
