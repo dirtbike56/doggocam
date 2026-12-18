@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import NotificationSettings from '../ui/NotificationSettings';
 import { ActivityTimeline } from '../ui/ActivityTimeline';
 
 interface Device {
@@ -14,39 +15,18 @@ interface Share {
   email: string;
 }
 
-interface NotificationPreferences {
-  noise: boolean;
-  bark: boolean;
-  disconnect: boolean;
-}
-
-const DEFAULT_PREFERENCES: NotificationPreferences = {
-  noise: true,
-  bark: true,
-  disconnect: true,
-};
-
 export default function HistoryPage() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [shares, setShares] = useState<Record<string, Share[]>>({});
   const [shareEmails, setShareEmails] = useState<Record<string, string>>({});
-  const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     void (async () => {
-      const [deviceResponse, preferencesResponse] = await Promise.all([
-        fetch('/api/devices', { credentials: 'include' }),
-        fetch('/api/notifications/preferences', { credentials: 'include' }),
-      ]);
-      if (!deviceResponse.ok || !preferencesResponse.ok) {
-        throw new Error('Device sharing or notification preferences are unavailable.');
-      }
+      const deviceResponse = await fetch('/api/devices', { credentials: 'include' });
+      if (!deviceResponse.ok) throw new Error('Device sharing is unavailable.');
       const { devices: deviceData } = (await deviceResponse.json()) as { devices: Device[] };
-      const { preferences: notificationPreferences } = (await preferencesResponse.json()) as {
-        preferences: NotificationPreferences;
-      };
       const shareLists = await Promise.all(
         deviceData.filter((device) => !device.shared).map(async (device) => {
           const response = await fetch(`/api/devices/${device.deviceId}/shares`, {
@@ -60,7 +40,6 @@ export default function HistoryPage() {
       if (!active) return;
       setDevices(deviceData);
       setShares(Object.fromEntries(shareLists));
-      setPreferences(notificationPreferences);
     })().catch((cause: unknown) => {
       if (active) setError(cause instanceof Error ? cause.message : 'History unavailable.');
     });
@@ -109,27 +88,16 @@ export default function HistoryPage() {
     setError(null);
   }
 
-  async function savePreferences(next: NotificationPreferences) {
-    setPreferences(next);
-    const response = await fetch('/api/notifications/preferences', {
-      method: 'PATCH',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
-    });
-    if (!response.ok) {
-      setError('Notification preferences could not be saved.');
-      return;
-    }
-    setError(null);
-  }
-
   return (
     <main className="page">
       <p>
         <Link to="/">← Home</Link>
       </p>
       <h1>Monitoring history</h1>
+      <details className="card">
+        <summary>Notification settings</summary>
+        <NotificationSettings />
+      </details>
       <ActivityTimeline />
       {error && <div className="card" role="alert">{error}</div>}
 
@@ -170,23 +138,6 @@ export default function HistoryPage() {
             )}
           </div>
         ))}
-      </section>
-
-      <section className="card">
-        <h2>Notifications</h2>
-        {(['noise', 'bark', 'disconnect'] as const).map((kind) => (
-          <label key={kind} style={{ display: 'block' }}>
-            <input
-              type="checkbox"
-              checked={preferences[kind]}
-              onChange={(event) =>
-                void savePreferences({ ...preferences, [kind]: event.target.checked })
-              }
-            />{' '}
-            {kind === 'disconnect' ? 'Camera offline' : kind === 'bark' ? 'Barking' : 'Other noise'}
-          </label>
-        ))}
-        <p className="muted">Delivery uses the server-configured Home Assistant webhook.</p>
       </section>
 
     </main>

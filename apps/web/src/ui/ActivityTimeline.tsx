@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   activityQuery, groupEvents, labels, orderedSessions, pageEvents, requestActivity,
   type Activity, type ActivityEvent, type Filter,
 } from '../lib/activity';
 import './activity.css';
 
-function useActivity(url: string) {
-  const [result, setResult] = useState<{ url: string; data: Activity }>();
+function useActivity<T = Activity>(url: string) {
+  const [result, setResult] = useState<{ url: string; data: T }>();
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const refresh = () => setRevision(n => n + 1);
@@ -21,7 +21,7 @@ function useActivity(url: string) {
       if (document.hidden) return;
       try {
         const response = await requestActivity(url, { signal });
-        const data: Activity = await response.json();
+        const data: T = await response.json();
         if (signal.aborted) return;
         setResult({ url, data });
         setError('');
@@ -197,4 +197,28 @@ function EventRow({ event, playing, toggle, refresh }: {
     </div>
     {error && <p role="alert">{error}</p>}
   </article>;
+}
+
+export function NotificationEvent() {
+  const [params] = useSearchParams();
+  const id = params.get('event');
+  const [playing, setPlaying] = useState(false);
+  const { data, error, refresh } = useActivity<{ event: ActivityEvent }>(
+    id ? '/api/events/' + encodeURIComponent(id) : '',
+  );
+  return (
+    <main className="page">
+      <Link to="/history">All activity</Link>
+      {!id ? <ActivityTimeline /> : (
+        <section className="activity card">
+          <h1>DoggoCam event</h1>
+          {error ? (
+            <div role="alert">{error} <Link to="/login">Sign in</Link> <button onClick={refresh}>Retry</button></div>
+          ) : data ? (
+            <EventRow event={data.event} playing={playing} toggle={() => setPlaying(!playing)} refresh={refresh} />
+          ) : <p role="status">Loading event…</p>}
+        </section>
+      )}
+    </main>
+  );
 }

@@ -1,0 +1,20 @@
+alias: DoggoCam iPhone alerts
+triggers:
+  - trigger: webhook
+    webhook_id: "REPLACE_WITH_PRIVATE_RANDOM_WEBHOOK_ID"
+    allowed_methods: [POST]
+    local_only: true
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.json is defined
+         and trigger.json.recipientId == 'REPLACE_WITH_DOGGOCAM_USER_UUID'
+         and trigger.json.kind in ['bark', 'noise', 'motion', 'disconnect', 'reconnect', 'recording_failure'] }}
+actions:
+  - action: notify.mobile_app_replace_with_iphone
+    data:
+      title: "{{ trigger.json.title }}"
+      message: "{{ trigger.json.message }}"
+      data: >-
+        {{ {'url': trigger.json.url} if trigger.json.url else {} }}
+mode: queued

@@ -6,6 +6,7 @@ import HomePage from './pages/Home';
 import HistoryPage from './pages/History';
 import LoginPage from './pages/Login';
 import WatchPage from './pages/Watch';
+import { NotificationEvent } from './ui/ActivityTimeline';
 import './styles.css';
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
@@ -20,6 +21,7 @@ createRoot(document.getElementById('root')!).render(
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/login" element={<LoginPage />} />
+        <Route path="/activity" element={<NotificationEvent />} />
         <Route path="/history" element={<HistoryPage />} />
         <Route path="/camera" element={<CameraPage />} />
         <Route path="/watch" element={<WatchPage />} />

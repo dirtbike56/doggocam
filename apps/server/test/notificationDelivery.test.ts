@@ -115,6 +115,19 @@ describe('notification delivery', () => {
     expect(h.store.listDeliveries('owner').filter((d) => d.status === 'suppressed').map((d) => d.reason)).toContain('cooldown');
   });
 
+  it('deduplicates recording failures independently of detection alerts and cooldowns', async () => {
+    const h = harness();
+    h.store.setNotificationPreferences('owner', { cooldownsSec: { recordingFailure: 0 } });
+    const event = { eventId: 'clip-1' };
+    await h.service.send('owner', 'bark', event);
+    await h.service.send('owner', 'recordingFailure', event);
+    const repeat = await h.service.send('owner', 'recordingFailure', event);
+    expect(repeat.reason).toBe('duplicate');
+    expect(h.sent.map(item => item.kind)).toEqual(['bark', 'recording_failure']);
+    h.store.setNotificationPreferences('owner', { recordingFailure: false });
+    expect((await h.service.send('owner', 'recordingFailure', { eventId: 'clip-2' })).reason).toBe('disabled');
+  });
+
   it('holds alerts during quiet hours but still delivers camera-health notifications', async () => {
     const h = harness();
     h.store.setNotificationPreferences('owner', {

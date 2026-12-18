@@ -195,7 +195,7 @@ export class NotificationService {
     if (!userId) return { status: 'suppressed', reason: 'no-recipient' };
     const preferences = this.sessions.getNotificationPreferences(userId);
     if (!preferences[kind] && !payload.test) return { status: 'suppressed', reason: 'disabled' };
-    if (payload.eventId && this.sessions.hasActiveDelivery(userId, kind, payload.eventId)) {
+    if (payload.eventId && this.sessions.hasActiveDelivery(userId, WIRE_KIND[kind], payload.eventId)) {
       return { status: 'suppressed', reason: 'duplicate' };
     }
     const nowMs = this.now();
