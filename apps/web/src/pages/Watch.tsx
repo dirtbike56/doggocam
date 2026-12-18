@@ -2,6 +2,8 @@ import { isValidRoomCode, normalizeRoomCode, type IceServer, type ServerToClient
 import { QRCodeSVG } from 'qrcode.react';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { createWhepPeer, videoPlayback } from '../lib/whepPeer';
+import { WhepViewerController, type ViewerStatus } from '../lib/whepViewer';
 import { primeAlertSound } from '../lib/alerts';
 import { getRouteInfo, rtcConfig, type RouteInfo } from '../lib/rtcstats';
 import { SignalingClient } from '../lib/signaling';
@@ -22,16 +24,17 @@ import MonitorPanel from '../ui/MonitorPanel';
 type Roster = Extract<ServerToClient, { t: 'roster' }>;
 
 type Status =
-  | 'connecting'
+  | ViewerStatus
   | 'waiting-offer'
-  | 'live'
-  | 'camera-offline'
   | 'room-full'
   | 'rate-limited'
   | 'revoked'
   | 'superseded';
 
 const STATUS_TEXT: Record<Status, string> = {
+  reconnecting: 'Reconnecting…',
+  'needs-interaction': 'Playback paused',
+  failed: 'Connection failed',
   connecting: 'Connecting…',
   'waiting-offer': 'Connected — waiting for the camera…',
   live: 'Live',
@@ -83,22 +86,6 @@ function videoStyle(boost: NightBoost, rotation: Rotation): CSSProperties | unde
   return Object.keys(style).length > 0 ? style : undefined;
 }
 
-function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
-  return new Promise((resolve) => {
-    const timeout = window.setTimeout(done, 10_000);
-    function done() {
-      window.clearTimeout(timeout);
-      pc.removeEventListener('icegatheringstatechange', onStateChange);
-      resolve();
-    }
-    function onStateChange() {
-      if (pc.iceGatheringState === 'complete') done();
-    }
-    pc.addEventListener('icegatheringstatechange', onStateChange);
-  });
-}
-
 type Panel = 'monitor' | 'connections' | 'invite';
 
 interface SignalPayload {
@@ -129,6 +116,8 @@ export default function WatchPage() {
   const [rotation, setRotation] = useState<Rotation>(loadRotation);
   const [alertToast, setAlertToast] = useState<'noise' | 'motion' | null>(null);
 
+  const viewerRef = useRef<WhepViewerController | null>(null);
+  const [failure, setFailure] = useState<string>();
   const sigRef = useRef<SignalingClient | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const talkPcRef = useRef<RTCPeerConnection | null>(null);
@@ -377,75 +366,40 @@ export default function WatchPage() {
 
   useEffect(() => {
     if (!deviceId) return;
-    let active = true;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    let pc: RTCPeerConnection | null = null;
-    let mediaSessionId: string | null = null;
-    function releaseMediaSession() {
-      const sessionId = mediaSessionId;
-      mediaSessionId = null;
-      if (!sessionId) return;
-      void fetch(`/api/media/whep/${encodeURIComponent(sessionId)}`, {
-        method: 'DELETE',
-        credentials: 'include',
-        keepalive: true,
-      }).then((response) => {
-        if (!response.ok && response.status !== 404) {
-          console.warn(`WHEP session cleanup returned HTTP ${response.status}.`);
-        }
-      }).catch(() => {
-        console.warn('WHEP session cleanup failed.');
-      });
-    }
-    const connect = async () => {
-      try {
-        const iceResponse = await fetch('/api/media/ice', { credentials: 'include' });
-        if (!iceResponse.ok) throw new Error('Authentication required.');
-        const iceBody = (await iceResponse.json()) as { iceServers: RTCIceServer[] };
-        pc = new RTCPeerConnection(rtcConfig(iceBody.iceServers));
-        pcRef.current = pc;
-        pc.addTransceiver('video', { direction: 'recvonly' });
-        pc.addTransceiver('audio', { direction: 'recvonly' });
-        pc.ontrack = (event) => {
-          setRemoteStream(event.streams[0] ?? new MediaStream([event.track]));
-          setStatus('live');
-        };
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        await waitForIceGathering(pc);
-        const response = await fetch(
-          `/api/media/whep?deviceId=${encodeURIComponent(deviceId)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/sdp' },
-            body: pc.localDescription?.sdp ?? '',
-            credentials: 'include',
-          },
-        );
-        if (!response.ok) throw new Error('Server media stream is not available.');
-        mediaSessionId = response.headers.get('X-DoggoCam-WHEP-Session');
-        if (!mediaSessionId) throw new Error('Server media session could not be tracked.');
-        await pc.setRemoteDescription({ type: 'answer', sdp: await response.text() });
-      } catch {
-        releaseMediaSession();
-        pc?.close();
-        if (pcRef.current === pc) pcRef.current = null;
-        if (active) {
-          setStatus('camera-offline');
-          retryTimer = setTimeout(() => void connect(), 5000);
-        }
-      }
+    const viewer = new WhepViewerController({
+      createPeer: () => createWhepPeer(deviceId, (peer) => { pcRef.current = peer; }),
+      playback: videoPlayback(() => videoRef.current),
+      onStream: setRemoteStream,
+      onStatus(next, detail) {
+        setFailure(next === 'failed' ? detail : undefined);
+        setStatus(next);
+        if (next !== 'live') talkStop();
+      },
+    });
+    viewerRef.current = viewer;
+    const foreground = () => {
+      if (!document.hidden) void viewer.foreground();
     };
-    void connect();
-    window.addEventListener('pagehide', releaseMediaSession);
+    const visibility = () => document.hidden ? viewer.background() : foreground();
+    const suspend = () => viewer.suspend();
+    const network = () => viewer.networkChanged(navigator.onLine);
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', suspend);
+    window.addEventListener('pageshow', foreground);
+    window.addEventListener('focus', foreground);
+    window.addEventListener('online', network);
+    window.addEventListener('offline', network);
+    viewer.start();
+    if (document.hidden) viewer.background();
     return () => {
-      active = false;
-      window.removeEventListener('pagehide', releaseMediaSession);
-      releaseMediaSession();
-      if (retryTimer) clearTimeout(retryTimer);
-      pc?.close();
-      if (pcRef.current === pc) pcRef.current = null;
-      setRemoteStream(null);
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', suspend);
+      window.removeEventListener('pageshow', foreground);
+      window.removeEventListener('focus', foreground);
+      window.removeEventListener('online', network);
+      window.removeEventListener('offline', network);
+      viewer.stop();
+      viewerRef.current = null;
     };
   }, [deviceId]);
 
@@ -579,8 +533,8 @@ export default function WatchPage() {
   }, [deviceId]);
 
   useEffect(() => {
-    if (videoRef.current && remoteStream) videoRef.current.srcObject = remoteStream;
-  }, [remoteStream]);
+    if (!deviceId && videoRef.current && remoteStream) videoRef.current.srcObject = remoteStream;
+  }, [deviceId, remoteStream]);
 
   useEffect(() => {
     if (panel !== 'connections' || status !== 'live') return;
@@ -677,9 +631,17 @@ export default function WatchPage() {
               onClick={() => togglePanel('connections')}
             >
               <span className="dot" />
-              {STATUS_TEXT[status]}
+              {failure ?? STATUS_TEXT[status]}
               {status === 'live' && roster && `: ${roster.viewers.length} watching`}
             </button>
+            {status === 'needs-interaction' && (
+              <button className="primary" onClick={() => void viewerRef.current?.resume()}>
+                Resume
+              </button>
+            )}
+            {status === 'failed' && (
+              <button onClick={() => viewerRef.current?.retry()}>Retry</button>
+            )}
             {status === 'live' && (
               <>
                 <button
@@ -732,7 +694,7 @@ export default function WatchPage() {
               />
             )}
 
-            {status === 'live' && (
+            {(deviceId || status === 'live') && (
               // Kept mounted (hidden via CSS) so detection keeps running
               // while the panel is closed.
               <div style={panel === 'monitor' || editingRoi ? undefined : { display: 'none' }}>
