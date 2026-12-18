@@ -17,6 +17,7 @@ import {
   type NightBoost,
   type Rotation,
 } from '../lib/store';
+import { ActivityButton } from '../ui/ActivityTimeline';
 import ConnectionsPanel from '../ui/ConnectionsPanel';
 import MonitorPanel from '../ui/MonitorPanel';
 
@@ -101,6 +102,7 @@ export default function WatchPage() {
 
   const [status, setStatus] = useState<Status>('connecting');
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [activityOpen, setActivityOpen] = useState(false);
   const [muted, setMuted] = useState(true);
   const [talking, setTalking] = useState(false);
   const [talkbackReady, setTalkbackReady] = useState(false);
@@ -131,7 +133,7 @@ export default function WatchPage() {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Controls stay up whenever hiding them would strand the user.
-  const pinned = status !== 'live' || panel !== null || talking || editingRoi;
+  const pinned = activityOpen || status !== 'live' || panel !== null || talking || editingRoi;
   const chromeShown = controlsVisible || pinned;
 
   function poke() {
@@ -607,7 +609,7 @@ export default function WatchPage() {
           ref={videoRef}
           autoPlay
           playsInline
-          muted={muted}
+          muted={muted || activityOpen}
           style={videoStyle(boost, rotation)}
         />
       </div>
@@ -624,6 +626,9 @@ export default function WatchPage() {
           <h1>
             <Link to="/">DoggoCam</Link> · watch
           </h1>
+          {deviceId && (
+            <ActivityButton deviceId={deviceId} open={activityOpen} onOpen={setActivityOpen} />
+          )}
           <div className="row">
             <button
               className={`badge ${status === 'live' ? 'live' : status === 'revoked' ? 'bad' : 'warn'}`}

@@ -1,0 +1,39 @@
+.activityDialog {
+  width: min(100%, 720px);
+  max-width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: 0 0 env(safe-area-inset-bottom);
+  border: 0;
+  background: var(--bg);
+  color: var(--text);
+  overscroll-behavior: contain;
+}
+.activityDialog::backdrop { background: #000b; }
+.activityBar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+  padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+}
+.activity h2, .activity h3 { margin: 0; scroll-margin-top: 80px; }
+.activity small { color: #bac6d3; font-size: .9rem; font-weight: 400; }
+.activity select, .activity input { font: inherit; padding: 8px; max-width: 100%; }
+.activity select { display: block; width: 100%; }
+.activity button { min-height: 44px; padding: 8px 10px; }
+.activity button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
+.activity article { border-top: 1px solid #394454; padding: 14px 0; display: grid; gap: 10px; }
+.activity img, .activity .noThumb {
+  width: 94px;
+  height: 64px;
+  object-fit: cover;
+  border-radius: 8px;
+  background: var(--panel-2);
+  display: grid;
+  place-items: center;
+  font-size: .85rem;
+}
+.activity video { width: 100%; max-height: 60dvh; background: black; }
+.activity a, .activity .newEvent { color: var(--accent); }
+.activity a { padding: 12px 0; }
