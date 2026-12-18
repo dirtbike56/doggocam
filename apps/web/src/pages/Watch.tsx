@@ -4,7 +4,6 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { createWhepPeer, videoPlayback } from '../lib/whepPeer';
 import { WhepViewerController, type ViewerStatus } from '../lib/whepViewer';
-import { primeAlertSound } from '../lib/alerts';
 import { getRouteInfo, rtcConfig, type RouteInfo } from '../lib/rtcstats';
 import { SignalingClient } from '../lib/signaling';
 import {
@@ -671,7 +670,6 @@ export default function WatchPage() {
                     const next = !muted;
                     setMuted(next);
                     if (!next) {
-                      primeAlertSound();
                       void videoRef.current?.play().catch(() => {});
                     }
                   }}

@@ -6,7 +6,7 @@ import {
 } from '@babymon/detection';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { alertSoundReady, playAlertSound, primeAlertSound, vibrate } from '../lib/alerts';
+import { showDetectionAlert } from '../lib/alerts';
 
 const GRID_W = 64;
 const GRID_H = 48;
@@ -75,7 +75,6 @@ export default function MonitorPanel({
   const [roi, setRoi] = useState<Roi | null>(loadRoi);
   const [editingRoi, setEditingRoiRaw] = useState(false);
   const [flash, setFlash] = useState<'noise' | 'motion' | null>(null);
-  const [soundBlocked, setSoundBlocked] = useState(false);
 
   const lastAlertRef = useRef<Record<string, number>>({});
   const noiseOnRef = useRef(noiseOn);
@@ -96,20 +95,8 @@ export default function MonitorPanel({
     const last = lastAlertRef.current[kind] ?? 0;
     if (now - last < ALERT_COOLDOWN_MS) return;
     lastAlertRef.current[kind] = now;
-    playAlertSound();
-    vibrate();
-    onAlert?.(kind);
-    setFlash(kind);
-    setTimeout(() => setFlash(null), 2000);
+    showDetectionAlert(kind, setFlash, onAlert);
   }
-
-  // Surface it when the browser has silenced our audio (iOS does this after
-  // screen lock / calls / app switches) instead of failing silently.
-  useEffect(() => {
-    if (!noiseOn && !motionOn) return;
-    const timer = setInterval(() => setSoundBlocked(!alertSoundReady()), 2000);
-    return () => clearInterval(timer);
-  }, [noiseOn, motionOn]);
 
   // ---- noise: RMS of the remote audio at ~10 Hz through AdaptiveThreshold
   useEffect(() => {
@@ -206,20 +193,11 @@ export default function MonitorPanel({
         )}
       </div>
 
-      {(noiseOn || motionOn) && soundBlocked && (
-        <div className="soundBlocked">
-          🔇 Alert sound is blocked by the browser — tap anywhere once to re-enable it.
-        </div>
-      )}
-
       <label className="toggle">
         <input
           type="checkbox"
           checked={noiseOn}
-          onChange={(e) => {
-            primeAlertSound();
-            setNoiseOn(e.target.checked);
-          }}
+          onChange={(e) => setNoiseOn(e.target.checked)}
         />
         Noise alerts (adapts to steady background noise)
       </label>
@@ -237,10 +215,7 @@ export default function MonitorPanel({
         <input
           type="checkbox"
           checked={motionOn}
-          onChange={(e) => {
-            primeAlertSound();
-            setMotionOn(e.target.checked);
-          }}
+          onChange={(e) => setMotionOn(e.target.checked)}
         />
         Motion alerts
       </label>

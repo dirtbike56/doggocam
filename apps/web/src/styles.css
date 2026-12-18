@@ -428,15 +428,6 @@ label.toggle {
   color: var(--dim);
 }
 
-.soundBlocked {
-  font-size: 0.82rem;
-  line-height: 1.4;
-  color: var(--warn);
-  background: rgba(255, 180, 84, 0.1);
-  border-radius: 8px;
-  padding: 8px 10px;
-}
-
 /* Netflix-style watch stage: full-viewport video, auto-hiding chrome */
 .watchStage {
   position: fixed;
